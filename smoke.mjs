@@ -1830,6 +1830,155 @@ check('关掉 Word 路径后回到引导', (await callQ({ action: 'docx_sync' })
 teardown(q.disposers)
 fs.rmSync(homeQ, { recursive: true, force: true })
 
+/* ── 相位 R：读书记（书 / 摘录 / 旁注 / 想法 四层） ── */
+console.log('\n[R] 读书记')
+const homeR = fs.mkdtempSync(path.join(os.tmpdir(), 'gongwei-r-'))
+process.env.DSH_HOME = homeR
+const logsR = []
+const webR = makeWebServer()
+const r = makeCtx(logsR, null, webR, makeConnection())
+const pluginR = await import(`./index.js?r=1`)
+pluginR.apply(r.ctx)
+await new Promise((resolve) => setTimeout(resolve, 150))
+
+const toolR = r.registered.tools.find((t) => t.name === 'gongwei')
+const callR = (args) => toolR.execute(args, {})
+const READING_FILE_R = path.join(homeR, 'dsh-gongwei', 'reading.json')
+const readR = () => JSON.parse(fs.readFileSync(READING_FILE_R, 'utf8'))
+const cmdR = (raw) => r.registered.commands.find((c) => c.name === 'gongwei').handler({ rawInput: raw })
+
+// ① 空状态：给引导语，而且不为了「空」去建文件
+const emptyR = await callR({ action: 'book_show' })
+check('空读书记给引导语', emptyR.includes('还是空的'), emptyR)
+check('空状态不建 reading.json', !fs.existsSync(READING_FILE_R))
+
+// ② 没书就往里记 → 明确要求先收一本，而不是瞎挂
+const noBookR = await callR({ action: 'book_quote', text: '一句没有主人的话' })
+check('没书时拒绝记摘录', noBookR.includes('还没收书'), noBookR)
+check('没书时不落盘', !fs.existsSync(READING_FILE_R))
+
+// ③ 收书：独立文件、状态默认在读、开始日期是今天
+const addBookR = await callR({ action: 'book_add', text: '《欢迎来到穷光蛋之家》', author: '某作者' })
+check('收书有回执', addBookR.includes('收进来了'), addBookR)
+check('收书落盘到 reading.json', fs.existsSync(READING_FILE_R) && readR().books.length === 1)
+check('收书名去掉书名号', readR().books[0].title === '欢迎来到穷光蛋之家', readR().books[0].title)
+check('新书默认在读', readR().books[0].status === 'reading', readR().books[0].status)
+check('新书记了开始日期', readR().books[0].startedDay === todayKey, readR().books[0].startedDay)
+
+// ④ 同名不新建，只更新作者
+const againR = await callR({ action: 'book_add', text: '欢迎来到穷光蛋之家' })
+check('同名不新建第二本', readR().books.length === 1, readR().books.length)
+check('重复收书回执说明已在书单', againR.includes('已经在书单里'), againR)
+await callR({ action: 'book_add', text: '欢迎来到穷光蛋之家', author: '某作者（确认）' })
+check('同名时更新作者', readR().books[0].author === '某作者（确认）', readR().books[0].author)
+
+// ⑤ 三类记录分别落到 kind 上，摘录保留原文一字不改
+const quoteR = '钱不是万能的，但没有钱是万万不能的。'
+await callR({ action: 'book_quote', text: quoteR, page: 'P12' })
+await callR({ action: 'book_note', text: '书友说这一段写得太狠了', from: '某书友' })
+await callR({ action: 'book_thought', text: '我觉得这句话其实在讲安全感' })
+const entriesR = readR().entries
+check('三类记录都落盘', entriesR.length === 3, entriesR.length)
+check('摘录 kind 正确', entriesR[0].kind === 'quote', entriesR[0].kind)
+check('旁注 kind 正确', entriesR[1].kind === 'note', entriesR[1].kind)
+check('想法 kind 正确', entriesR[2].kind === 'thought', entriesR[2].kind)
+check('摘录原文一字不改', entriesR[0].text === quoteR, entriesR[0].text)
+check('旁注带出处', entriesR[1].from === '某书友', entriesR[1].from)
+check('页号码落盘', entriesR[0].page === 'P12', entriesR[0].page)
+check('记录都挂在这本书上', entriesR.every((e) => e.bookId === readR().books[0].id))
+
+// ⑥ 不填书名时接到「最近在读」那本
+await callR({ action: 'book_thought', text: '没写书名也应该挂到在读那本' })
+check('缺省接到最近在读', readR().entries[3].bookId === readR().books[0].id)
+
+// ⑦ 指定不存在的书 → 报错，不产生孤儿记录
+const beforeMissR = readR().entries.length
+const missR = await callR({ action: 'book_quote', text: '孤儿句子', book: '这本书不存在' })
+check('指定不存在的书会报错', missR.includes('书单里没有'), missR)
+check('报错时没写入记录', readR().entries.length === beforeMissR)
+
+// ⑧ 第二本书 + 状态流转
+await callR({ action: 'book_add', text: '数学之美', book_status: 'want' })
+const wantR = readR().books.find((b) => b.title === '数学之美')
+check('想读状态落盘', wantR.status === 'want', wantR.status)
+await callR({ action: 'book_status', book: '数学之美', book_status: 'done' })
+const doneR = readR().books.find((b) => b.title === '数学之美')
+check('状态能标成读完', doneR.status === 'done', doneR.status)
+check('读完记了日期', doneR.doneDay === todayKey, doneR.doneDay)
+
+// ⑨ 书名可以只写几个字
+const partialR = await callR({ action: 'book_quote', text: '部分书名也能对上', book: '穷光蛋' })
+check('书名部分匹配', partialR.includes('欢迎来到穷光蛋之家'), partialR)
+
+// ⑩ 删除：按 id 与按关键词
+const beforeDropR = readR().entries.length
+const targetR = readR().entries[0].id
+const dropR = await callR({ action: 'book_drop', ref: targetR })
+check('按 id 删记录', dropR.includes('删掉了'), dropR)
+check('删除后条数 -1', readR().entries.length === beforeDropR - 1, readR().entries.length)
+const dropKwR = await callR({ action: 'book_drop', ref: '孤儿句子' })
+check('按关键词找不到时给提示', dropKwR.includes('没找到'), dropKwR)
+
+// ⑪ 记忆段：只报摘要 + 最近在读，不把整本摘录塞进去
+const secR = r.registered.sections.find((s) => s.name === 'gongwei-memory')
+const memR = secR.text()
+check('记忆段带出读书记', memR.includes('读书记'), memR.slice(-600))
+check('记忆段带出最近在读那本', memR.includes('最近在读：《欢迎来到穷光蛋之家》'), memR.slice(-600))
+check('记忆段不塞整本摘录', !memR.includes('这句不应该出现在记忆里'))
+
+// ⑫ 斜杠命令：读 / 摘 / 旁注 / 想法 / 读完了 / 书记
+const cmdShelfR = await cmdR('读')
+check('命令「读」空参报书单', cmdShelfR.text.includes('书单'), cmdShelfR.text)
+const cmdAddR = await cmdR('读《人类简史》')
+check('命令「读《书名》」收书', cmdAddR.text.includes('收进来了'), cmdAddR.text)
+const cmdQuoteR = await cmdR('摘：这句是从命令里记的')
+check('命令「摘：」记摘录', cmdQuoteR.text.includes('摘录记到'), cmdQuoteR.text)
+const cmdNoteR = await cmdR('旁注：书友评论走命令')
+check('命令「旁注：」记旁注', cmdNoteR.text.includes('旁注记到'), cmdNoteR.text)
+const cmdThoughtR = await cmdR('想法：自己的想法走命令')
+check('命令「想法：」记想法', cmdThoughtR.text.includes('想法记到'), cmdThoughtR.text)
+const cmdDoneR = await cmdR('读完了 人类简史')
+check('命令「读完了」改状态', cmdDoneR.text.includes('读完'), cmdDoneR.text)
+const cmdShowR = await cmdR('书记')
+check('命令「书记」报书单', cmdShowR.text.includes('书单'), cmdShowR.text)
+// 「想法」不能再被「感想」抢走
+const cmdThinkR = await cmdR('感想：这是今天的感想，不是读书想法')
+check('「感想」仍走成长手记', cmdThinkR.text.includes('感想收下了') && !cmdThinkR.text.includes('记到《'), cmdThinkR.text)
+
+// ⑬ HTTP 接口：面板读的就是它
+const routeR = webR.routes.find((x) => x.path === '/dsh-gongwei/api/reading')
+check('注册了读书记路由', routeR !== undefined, webR.routes.map((x) => x.path))
+const getR = await callRoute(routeR)
+check('GET 读书记 ok', getR.json?.ok === true && Array.isArray(getR.json?.books), getR.json)
+check('GET 带统计', getR.json?.stats?.books >= 3 && getR.json.stats.entries > 0, getR.json?.stats)
+check('GET 里在读排前面', getR.json.books[0].status === 'reading', getR.json.books.map((b) => b.status))
+const postBookR = await callRoute(routeR, { method: 'POST', body: { op: 'book', title: '面板里收的书', author: '面板作者' } })
+check('POST 收书成功', postBookR.json?.ok === true && postBookR.json.books.some((b) => b.title === '面板里收的书'), postBookR.json?.error)
+const postEntryR = await callRoute(routeR, { method: 'POST', body: { op: 'entry', kind: 'note', text: '面板里记的旁注', from: '面板书友' } })
+check('POST 记旁注成功', postEntryR.json?.ok === true && postEntryR.json.counts.note > 0, postEntryR.json?.error)
+const panelEntryR = postEntryR.json.books.flatMap((b) => b.entries).find((e) => e.text === '面板里记的旁注')
+check('POST 记旁注挂上了书', panelEntryR !== undefined, postEntryR.json.books.map((b) => b.title))
+const delR = await callRoute(routeR, { method: 'DELETE', path: `/dsh-gongwei/api/reading/${encodeURIComponent(panelEntryR.id)}` })
+check('DELETE 删记录成功', delR.json?.ok === true && !delR.json.books.some((b) => b.entries.some((e) => e.id === panelEntryR.id)), delR.json?.error)
+
+// ⑭ 信任栅栏：不可信来源一律 401，数据不外泄
+const webBadR = makeWebServer()
+const badR = makeCtx([], null, webBadR, makeConnection({ reject: true }))
+const pluginBadR = await import(`./index.js?r=2`)
+pluginBadR.apply(badR.ctx)
+await new Promise((resolve) => setTimeout(resolve, 150))
+const readingBadR = webBadR.routes.find((x) => x.path === '/dsh-gongwei/api/reading')
+check('不可信来源也注册了路由', readingBadR !== undefined, webBadR.routes.map((x) => x.path))
+const rejectedR = await callRoute(readingBadR)
+check('不可信来源被 401 拦下', rejectedR.status === 401, rejectedR.status)
+check('被拦时没吐数据', rejectedR.json?.books === undefined, rejectedR.json)
+teardown(badR.disposers)
+
+check('R 没有 error 日志', logsR.every(([level]) => level !== 'error'), logsR)
+
+teardown(r.disposers)
+fs.rmSync(homeR, { recursive: true, force: true })
+
 fs.rmSync(homeB, { recursive: true, force: true })
 fs.rmSync(homeC, { recursive: true, force: true })
 fs.rmSync(homeD, { recursive: true, force: true })

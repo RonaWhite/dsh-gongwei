@@ -23,6 +23,7 @@
 8. **Word 汇总**：每年一个 `.docx`，把用户发来的原话（学习记录、感想、周末小变化）按时间抄进去；只追加不重建，手改的措辞不会被覆盖。详见下面「Word 汇总」一节。
 9. **持久记忆**：所有数据落盘在 `DSH_HOME/dsh-gongwei/state.json`，并且每天的最新状态会进入对话上下文——你直接问「我这周怎么样」我就知道，不需要你复述。
 10. **桌宠也知道**：同一个摘要还会挂到 dsh-pet 的对话记忆槽（`petApi7340.memory`）上，所以你跟小鱼聊天时它也知道你今天几点到、学了什么、连续几天了。
+11. **读书记**：收书、收书里的原句、收书友的评论、收你自己的判断。四层按「谁说的」分开存——摘录是作者的原话，旁注是别人的话，想法才是你的。详见下面「读书记」一节。
 
 ## 成长手记
 
@@ -41,10 +42,10 @@ node tools/patch-pet-lines.mjs --restore  # 用 .pre-lines.orig 还原
 | 入口 | 怎么做 |
 | --- | --- |
 | 桌宠右键 | 右键小鱼 → **对话**（已从「更多」挪到「碎碎念」前）/ 待办事项 / 打个卡 / 今天记录 / 记条感想 / **想学什么** / 本周战绩。点「打个卡」会用克隆音色念一句按当天情况变化的问候 |
-| 斜杠命令 | `/gongwei 打卡`、`/gongwei 记 今天看完了 LoRA 那篇`、`/gongwei 感想 方向还没定下来`、`/gongwei 想学 把 RetNet 的 cache 搞明白`、`/gongwei 池子`、`/gongwei 完了 1`、`/gongwei 撤销 1`、`/gongwei 搬`、`/gongwei 状态`、`/gongwei 周报`、`/gongwei 公众号` |
-| 设置页 | DSH 设置 → **想学的**：直接敲、直接勾、改正文、加备注、两步确认删除、「从待办搬过来」；DSH 设置 → **成长手记**：每日 / 周报 / 周末小变化三个页签，日记可展开/复制原文，周报可预览归档，周末小变化可看卡片并把草稿箱并进最近一个周末 |
-| 直接对话 | 「打个卡」「记一下：今天跑通了 xx」「感想：这周有点浮躁」「我想学 Chroma 的检索参数」「这个看完了」「池子里还剩什么」「这周我怎么样」「出个公众号版周报」「记录周末小变化：这周末把厨房清了」「记个周末灵感：下周末试两道新菜」「把记录同步到 Word」 |
-| 工具 | 对话里的模型会调 `gongwei` 工具，`action` 取 `checkin / log / think / status / week / config / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / plan_import / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync` |
+| 斜杠命令 | `/gongwei 打卡`、`/gongwei 记 今天看完了 LoRA 那篇`、`/gongwei 感想 方向还没定下来`、`/gongwei 想学 把 RetNet 的 cache 搞明白`、`/gongwei 池子`、`/gongwei 完了 1`、`/gongwei 撤销 1`、`/gongwei 搬`、`/gongwei 状态`、`/gongwei 周报`、`/gongwei 公众号`、`/gongwei 读《书名》`、`/gongwei 摘 原文`、`/gongwei 旁注 书友说的`、`/gongwei 想法 我的判断`、`/gongwei 读完了`、`/gongwei 书记` |
+| 设置页 | DSH 设置 → **想学的**：直接敲、直接勾、改正文、加备注、两步确认删除、「从待办搬过来」；DSH 设置 → **成长手记**：每日 / 周报 / 周末小变化三个页签，日记可展开/复制原文，周报可预览归档，周末小变化可看卡片并把草稿箱并进最近一个周末；DSH 设置 → **读书记**：收书、记摘录/旁注/想法，按书回看时间线 |
+| 直接对话 | 「打个卡」「记一下：今天跑通了 xx」「感想：这周有点浮躁」「我想学 Chroma 的检索参数」「这个看完了」「池子里还剩什么」「这周我怎么样」「出个公众号版周报」「记录周末小变化：这周末把厨房清了」「记个周末灵感：下周末试两道新菜」「把记录同步到 Word」「我开始读《欢迎来到穷光蛋之家》了」「书里有句：……」「书友说：……」「我觉得这本书……」 |
+| 工具 | 对话里的模型会调 `gongwei` 工具，`action` 取 `checkin / log / think / status / week / config / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / plan_import / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync / book_add / book_quote / book_note / book_thought / book_status / book_show / book_drop` |
 
 五种入口写的是同一份数据。
 
@@ -102,6 +103,60 @@ node tools/patch-pet-lines.mjs --restore  # 用 .pre-lines.orig 还原
 排序 `sortedPlans()`：未完成在前（`createdAt` 倒序，**新的在前**），已完成在后（`doneAt` 倒序）。所以 `plan_list` 里的「1」是最新丢进去那条，不是最早那条。
 
 `findPlan(ref)` 的定位顺序：纯数字 = 上面的序号（1 起）→ 精确 id → 正文双向包含。命中多条时返回 `{ ambiguous: [...] }` 而不是 null，调用方必须判 `found.ambiguous`——这是刻意让它显式失败，而不是随便挑一条替用户做决定。
+
+## 读书记
+
+数据在独立文件 `$DSH_HOME/dsh-gongwei/reading.json`，**不进 `state.json`**——读书数据增长快，坏一处不该连累打卡。
+
+四层，按「谁说的」分开：
+
+| 层 | 是什么 | 谁说的 | 存在哪 |
+| --- | --- | --- | --- |
+| 书 | 书名 / 作者 / 在读·读完·想读 / 开始日 / 读完日 | — | `books[]` |
+| 摘录 `quote` | 书里的原句，**逐字保留，一个字都不改** | 作者 | `entries[]` kind=`quote` |
+| 旁注 `note` | 书友的评论、别人的观点，`from` 记是谁 | 别人 | `entries[]` kind=`note` |
+| 想法 `thought` | 你自己的判断、情绪、联想 | 你 | `entries[]` kind=`thought` |
+
+旁注必须单列，这不是洁癖：三年后回看，最容易忘的不是内容，而是**这句话到底是谁说的**——把别人的观点当成自己的，是记忆里最隐蔽的一种失真。
+
+- **收书幂等**：`addReadingBook(title, {author, status, now})` 同名不新建，只补/改作者和状态，所以「我开始读《X》了」说两次不会出现两本。
+- **没写书名就接「最近在读」**：`currentReadingBook()` 先按条目数最多、再按 `createdAt` 最新挑一本；一本在读的都没有时明确报错（「还没收书呢…」），**不建孤儿记录**。
+- **按书回看是核心**：`findReadingBook(ref)` 支持 id 精确、书名全等、书名双向包含（取最长标题），所以「穷光蛋」也能定位到《欢迎来到穷光蛋之家》。
+- **删按 id 或关键词**：`dropReadingRef(ref)`，命中多条返回候选清单而不是随便删一条。
+- **记忆段带摘要**：`memoryFacts()` 末尾报在读/读完本数、总记录数、最近在读那本 + 最近两条（每条截 60 字）——只报摘要，不把整本书塞进上下文。
+- **HTTP 面板数据**：`GET /dsh-gongwei/api/reading` 返回 `{ok, books:[{id,title,author,status,startedDay,doneDay,createdAt,entries,counts}], counts, stats}`（在读排第一）；`POST {op}` 的 `op` 取 `book / status / entry`；`PATCH|PUT /:id` 改记录或书；`DELETE /:id` 删一条。
+- **面板**：DSH 设置 → **读书记**，顶部统计、按书分组，点开一本书是它的时间线，不同来源左侧竖线不同（摘录实线、旁注虚线、想法浅灰）。
+
+```jsonc
+// reading.json
+{
+  "version": 1,
+  "seq": 4,                       // 生成 id 用，b<n> / r<n>
+  "books": [
+    {
+      "id": "b1",
+      "title": "欢迎来到穷光蛋之家",
+      "author": "",               // 可空
+      "status": "reading",        // reading / done / want
+      "startedDay": "2026-12-01",
+      "doneDay": "",
+      "createdAt": 1796100659167
+    }
+  ],
+  "entries": [
+    {
+      "id": "r3",
+      "bookId": "b1",
+      "kind": "quote",            // quote / note / thought
+      "text": "原句，一字不改",
+      "from": "",                 // 只有旁注才填：是谁说的
+      "page": "P12",              // 可选，不强制
+      "day": "2026-12-01",
+      "createdAt": 1796100689399
+    }
+  ]
+}
+```
 
 ## 周末小变化
 
@@ -179,6 +234,7 @@ python tools/docx-export.py --data-dir <GONGWEI 数据目录> --out <docx 路径
 DSH_HOME/dsh-gongwei/
   state.json                       # 全部打卡、记录、感想
   weekend-changes.json             # 周末小变化（跟 state.json 分开存）
+  reading.json                     # 读书记：书、摘录、旁注、想法（也分开存）
   reports/week-YYYY-MM-DD.md       # 统计表周报
   reports/week-YYYY-MM-DD-article.md # 公众号成文版
 ```
@@ -213,6 +269,7 @@ DSH_HOME/dsh-gongwei/
 - 桌宠对话的记忆是**只读追加**：插件往 system 末尾加一段「工位记录」，不改人设、不改历史。小鱼说了什么仍然由它自己的模型决定。
 - 「周末小变化」按周日归周末；它和打卡是两条独立数据，周末记录不计入出勤、不影响连续，漏记一个周末也不会被判成断档。
 - Word 汇总依赖本机 `python` + `python-docx`，后台追加失败只记日志；Word 里改过的文字不回写 JSON，删条目要么手删、要么 `docx_mode=rebuild` 整份重排。
+- 读书记里**摘录一律保留原文**：模型可以帮你归纳、解读，但归纳必须写进「想法」，不能改摘录。旁注单独一栏记「谁说的」，不做合并。
 
 ## 内容太多怎么办：气泡放摘要，全文进设置页
 

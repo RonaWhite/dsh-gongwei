@@ -1,9 +1,9 @@
 {
   "name": "dsh-gongwei",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
-  "description": "Workday check-in, daily study log, a wishlist of things to learn, weekly report and persistent memory, surfaced through the dsh-pet desktop pet.",
+  "description": "Workday check-in, daily study log, a wishlist of things to learn, a reading journal (books, quotes, reader notes, own thoughts), weekly report and persistent memory, surfaced through the dsh-pet desktop pet.",
   "license": "MIT",
   "engines": {
     "node": ">=18"
@@ -16,6 +16,7 @@
     "check-in",
     "habit-tracker",
     "journal",
+    "reading-notes",
     "weekly-report"
   ],
   "exports": {

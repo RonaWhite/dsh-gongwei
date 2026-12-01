@@ -155,6 +155,41 @@ const WEEKEND_RAW_MAX = 4000
 /** 只挡失控，正常一两年也到不了。 */
 const WEEKEND_MAX = 2000
 
+/* ────────────────────────── 读书记：三类条目 ────────────────────────── */
+
+/**
+ * 书生里东西分三类，按「谁说的」区分，不是按话题分。
+ *
+ * - quote（摘录）：书里的原句，作者说的。**一个字都不改**，以后引用/写文章直接用。
+ * - note（旁注）：书友的评论、别人的观点。单独一栏是刻意的——三年后翻回来，
+ *   看到一句特别对的话，很容易以为是自己想的。出处比内容更容易丢。
+ * - thought（想法）：用户自己的判断、联想、反驳。读后感就是从这里长的。
+ */
+const READING_KINDS = ['quote', 'note', 'thought']
+const READING_KIND_LABELS = { quote: '摘录', note: '旁注', thought: '想法' }
+/** 摘录可能是整段原文，给得宽；旁注/想法也统一用这个上限，省一套规则。 */
+const READING_TEXT_MAX = 4000
+const READING_TITLE_MAX = 120
+const READING_AUTHOR_MAX = 80
+const READING_PAGE_MAX = 40
+/** 书的状态：在读 / 读完 / 想读。 */
+const READING_STATUSES = ['reading', 'done', 'want']
+const READING_STATUS_LABELS = { reading: '在读', done: '读完', want: '想读' }
+/** 只挡失控。 */
+const READING_MAX_BOOKS = 500
+const READING_MAX_ENTRIES = 20000
+
+/** 用户顺口说的状态归一到三个值上；认不出就当作没改。 */
+function normalizeReadingStatus(raw) {
+  const s = String(raw ?? '').trim()
+  if (s === '') return null
+  if (READING_STATUSES.includes(s)) return s
+  if (/读完了|看完|读完|结束/.test(s)) return 'done'
+  if (/开始读|在读|正在读|看起|开读/.test(s)) return 'reading'
+  if (/想读|待读|准备读|打算读/.test(s)) return 'want'
+  return null
+}
+
 /** 用户随口说的分类往五类里收；收不进去就放「其他」，绝不因为分类名不标准就拒收。 */
 const WEEKEND_TYPE_ALIASES = {
   健康: '心态',
@@ -333,6 +368,84 @@ function saveWeekendStore(weekendStore) {
   fs.renameSync(tmp, WEEKEND_FILE)
 }
 
+/* ────────────────────────── 读书记：存取 ────────────────────────── */
+
+function emptyReadingStore() {
+  return { version: 1, seq: 0, books: [], entries: [] }
+}
+
+function parseReadingBook(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const title = String(raw.title ?? '').trim()
+  if (title === '') return null
+  const created = Number(raw.createdAt)
+  return {
+    id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : `b-${created || 0}`,
+    title: title.slice(0, READING_TITLE_MAX),
+    author: typeof raw.author === 'string' ? raw.author.trim().slice(0, READING_AUTHOR_MAX) : '',
+    status: READING_STATUSES.includes(raw.status) ? raw.status : 'reading',
+    startedDay: typeof raw.startedDay === 'string' ? raw.startedDay : '',
+    doneDay: typeof raw.doneDay === 'string' ? raw.doneDay : '',
+    createdAt: Number.isFinite(created) ? created : Date.now(),
+  }
+}
+
+function parseReadingEntry(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const text = String(raw.text ?? '').trim()
+  if (text === '') return null
+  const created = Number(raw.createdAt)
+  return {
+    id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : `r-${created || 0}`,
+    bookId: typeof raw.bookId === 'string' ? raw.bookId : '',
+    // 出处：书友的名字/楼层无所谓，能写就写；不写也知道这是「别人说的」。
+    from: typeof raw.from === 'string' ? raw.from.trim().slice(0, READING_AUTHOR_MAX) : '',
+    kind: READING_KINDS.includes(raw.kind) ? raw.kind : 'quote',
+    text: text.slice(0, READING_TEXT_MAX),
+    page: typeof raw.page === 'string' ? raw.page.trim().slice(0, READING_PAGE_MAX) : '',
+    day: typeof raw.day === 'string' ? raw.day : '',
+    createdAt: Number.isFinite(created) ? created : Date.now(),
+  }
+}
+
+/**
+ * 逐条容错地读。任何一条坏了就跳过那一条，不让它连坐整本书/整份数据——
+ * 这是周末那份数据的同一套做法，读书只会更需要它（条目更多、手改机会更多）。
+ */
+function loadReadingStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(READING_FILE, 'utf8'))
+    if (raw === null || typeof raw !== 'object') return emptyReadingStore()
+    const books = []
+    for (const item of Array.isArray(raw.books) ? raw.books : []) {
+      const parsed = parseReadingBook(item)
+      if (parsed !== null) books.push(parsed)
+    }
+    const entries = []
+    for (const item of Array.isArray(raw.entries) ? raw.entries : []) {
+      const parsed = parseReadingEntry(item)
+      if (parsed !== null) entries.push(parsed)
+    }
+    // 摘要重建：bookId 指向一本不存在的书时不要丢条目，挂到空 bookId 上，
+    // 面板里会归到「没归书的」那一组。宁可看着乱，也不悄悄吃掉用户写的东西。
+    return {
+      version: 1,
+      seq: Number(raw.seq) || 0,
+      books: books.slice(-READING_MAX_BOOKS),
+      entries: entries.slice(-READING_MAX_ENTRIES),
+    }
+  } catch {
+    return emptyReadingStore()
+  }
+}
+
+function saveReadingStore(readingStore) {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+  const tmp = `${READING_FILE}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(readingStore, null, 2), 'utf8')
+  fs.renameSync(tmp, READING_FILE)
+}
+
 /* ────────────────────────── 存储 ────────────────────────── */
 
 const HOME = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
@@ -347,6 +460,12 @@ const REPORT_DIR = path.join(DATA_DIR, 'reports')
  * 以后想导出、备份、手改某一类都要连坐。独立文件坏了也只丢这一块，打卡不受影响。
  */
 const WEEKEND_FILE = path.join(DATA_DIR, 'weekend-changes.json')
+/**
+ * 「读书记」又是单独一个文件，理由和周末一样，但更硬：读书数据增长最快
+ * （一本书几十条摘录很正常，几百上千条也不稀奇），而打卡数据从第一天起就要稳。
+ * 两者混在一个 JSON 里，一条长摘录带坏了整个文件，丢的是打卡历史。
+ */
+const READING_FILE = path.join(DATA_DIR, 'reading.json')
 
 const DEFAULT_CONFIG = {
   reminderTime: '21:30',
@@ -1203,6 +1322,8 @@ export function apply(ctx) {
   const store = loadStore()
   /** 周末小变化的数据是独立一份，跟打卡互不影响。 */
   let weekend = loadWeekendStore()
+  /** 读书记的数据也是独立一份（reading.json），理由见 READING_FILE 上的注释。 */
+  let reading = loadReadingStore()
   let base = null
   let petId = store.config.petId || ''
   let disposed = false
@@ -1698,6 +1819,20 @@ export function apply(ctx) {
       const summary = weekend.summaries[latest]
       if (summary) lines.push(`  - 总评：${summary}`)
       if (weekend.ideas.length > 0) lines.push(`- 周末灵感草稿箱还有 ${weekend.ideas.length} 条没并进去。`)
+    }
+    // 读书记：只报「在读哪本 + 最近记了什么」，不把整本摘录塞进上下文。
+    // 读书是很长的线，每轮都带全文会把上下文吃掉；要细节时调 gongwei 的 action=book_show。
+    if (reading.books.length > 0) {
+      const openBooks = reading.books.filter((book) => book.status === 'reading')
+      const current = currentReadingBook()
+      lines.push(`- 读书记：在读 ${openBooks.length} 本、读完 ${reading.books.filter((b) => b.status === 'done').length} 本，共 ${reading.entries.length} 条记录（摘录/旁注/想法）。`)
+      if (current !== null) {
+        lines.push(`  - 最近在读：《${current.title}》${current.author === '' ? '' : ` · ${current.author}`}，${readingEntriesOf(current.id).length} 条记录`)
+        const latest = readingEntriesOf(current.id).slice(-2)
+        for (const entry of latest) {
+          lines.push(`    - ${READING_KIND_LABELS[entry.kind]}：${entry.text.slice(0, 60)}`)
+        }
+      }
     }
     return lines
   }
@@ -2741,6 +2876,323 @@ export function apply(ctx) {
     }
   }
 
+  /* ── 读书记 ── */
+
+  /** 生成本地唯一 id；seq 落盘，重启也不撞。 */
+  function nextReadingId(prefix) {
+    reading.seq = (Number(reading.seq) || 0) + 1
+    return `${prefix}${reading.seq}`
+  }
+
+  function readingBooksByName() {
+    const map = new Map()
+    for (const book of reading.books) map.set(book.title, book)
+    return map
+  }
+
+  /**
+   * 找一本收。
+   *
+   * 顺序：id 精确 → 书名完全一致 → 书名互相包含（「穷光蛋之家」能对上《欢迎来到穷光蛋之家》）。
+   * 多个都能包含时取最长的那个标题，避免「数学之美」被「数学」抢走。
+   */
+  function findReadingBook(ref) {
+    const s = String(ref ?? '').trim()
+    if (s === '') return null
+    const byId = reading.books.find((book) => book.id === s)
+    if (byId) return byId
+    const clean = s.replace(/^[《「『"]|[》」』"]$/g, '').trim()
+    if (clean === '') return null
+    const exact = reading.books.find((book) => book.title === clean)
+    if (exact) return exact
+    const hits = reading.books.filter((book) => book.title.includes(clean) || clean.includes(book.title))
+    if (hits.length === 0) return null
+    return hits.sort((a, b) => b.title.length - a.title.length)[0]
+  }
+
+  /** 最近在读的那本：条数最多的「在读」，没有就在读里的最新一本。 */
+  function currentReadingBook() {
+    const readingBooks = reading.books.filter((book) => book.status === 'reading')
+    if (readingBooks.length === 0) return null
+    const counts = new Map(readingBooks.map((book) => [book.id, 0]))
+    for (const entry of reading.entries) {
+      if (counts.has(entry.bookId)) counts.set(entry.bookId, counts.get(entry.bookId) + 1)
+    }
+    return [...readingBooks].sort((a, b) => {
+      const diff = (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0)
+      return diff !== 0 ? diff : b.createdAt - a.createdAt
+    })[0]
+  }
+
+  function readingEntriesOf(bookId) {
+    return reading.entries.filter((entry) => entry.bookId === bookId).sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  /**
+   * 收录一本（或更新已有那本的作者/状态）。
+   *
+   * 同名不新建：读同一本书两次不该变成两个条目，否则摘录会分家，
+   * 读后感草稿也只能拼到一半。
+   */
+  function addReadingBook(title, { author = '', status = null, now = new Date() } = {}) {
+    const cleanTitle = String(title ?? '').trim().replace(/^[《「『"]|[》」』"]$/g, '').trim()
+    if (cleanTitle === '') return { ok: false, text: '书名是空的。' }
+    const existing = findReadingBook(cleanTitle)
+    const nextStatus = normalizeReadingStatus(status)
+    if (existing) {
+      let changed = false
+      if (author !== '' && existing.author !== author) {
+        existing.author = String(author).trim().slice(0, READING_AUTHOR_MAX)
+        changed = true
+      }
+      if (nextStatus !== null && existing.status !== nextStatus) {
+        existing.status = nextStatus
+        if (nextStatus === 'reading' && existing.startedDay === '') existing.startedDay = dateKeyOf(now)
+        if (nextStatus === 'done') existing.doneDay = dateKeyOf(now)
+        changed = true
+      }
+      if (changed) saveReadingStore(reading)
+      return {
+        ok: true,
+        book: existing,
+        text: changed
+          ? `《${existing.title}》更新了：${READING_STATUS_LABELS[existing.status]}${existing.author === '' ? '' : ` · ${existing.author}`}。`
+          : `《${existing.title}》已经在书单里了（${READING_STATUS_LABELS[existing.status]}，${readingEntriesOf(existing.id).length} 条记录）。`,
+      }
+    }
+    if (reading.books.length >= READING_MAX_BOOKS) return { ok: false, text: '书太多了，先删几本再收。' }
+    const book = {
+      id: nextReadingId('b'),
+      title: cleanTitle.slice(0, READING_TITLE_MAX),
+      author: String(author ?? '').trim().slice(0, READING_AUTHOR_MAX),
+      status: nextStatus ?? 'reading',
+      startedDay: (nextStatus ?? 'reading') === 'reading' ? dateKeyOf(now) : '',
+      doneDay: nextStatus === 'done' ? dateKeyOf(now) : '',
+      createdAt: now.getTime(),
+    }
+    reading.books.push(book)
+    saveReadingStore(reading)
+    return {
+      ok: true,
+      book,
+      text: `收进来了：《${book.title}》${book.author === '' ? '' : ` · ${book.author}`}（${READING_STATUS_LABELS[book.status]}）。以后说「摘一句」「书友说」「我觉得」我就记到这本上。`,
+    }
+  }
+
+  /**
+   * 记一条摘录/旁注/想法。
+   *
+   * bookRef 为空时接到「最近在读」那本上——用户不会每次都报书名，
+   * 但**接不上就一定问，不瞎猜**：没在读书就明确说要先收一本。
+   */
+  function addReadingEntry(kind, text, { bookRef = '', from = '', page = '', now = new Date() } = {}) {
+    const clean = String(text ?? '').trim()
+    if (clean === '') return { ok: false, text: '内容是空的。' }
+    if (reading.entries.length >= READING_MAX_ENTRIES) return { ok: false, text: '记录太多了，先删几条。' }
+    const wanted = READING_KINDS.includes(kind) ? kind : 'quote'
+    let book = null
+    if (String(bookRef ?? '').trim() !== '') {
+      book = findReadingBook(bookRef)
+      if (book === null) {
+        return { ok: false, text: `书单里没有「${String(bookRef).trim()}」。先说一句「开始读《书名》」，或者带上正确的书名。` }
+      }
+    } else {
+      book = currentReadingBook()
+      if (book === null) {
+        return { ok: false, text: '还没收书呢。先说一句「我开始读《书名》了」，然后再记。' }
+      }
+    }
+    const entry = {
+      id: nextReadingId('r'),
+      bookId: book.id,
+      from: String(from ?? '').trim().slice(0, READING_AUTHOR_MAX),
+      kind: wanted,
+      text: clean.slice(0, READING_TEXT_MAX),
+      page: String(page ?? '').trim().slice(0, READING_PAGE_MAX),
+      day: dateKeyOf(now),
+      createdAt: now.getTime(),
+    }
+    reading.entries.push(entry)
+    saveReadingStore(reading)
+    const label = READING_KIND_LABELS[wanted]
+    const where = entry.page === '' ? '' : `（${entry.page}）`
+    const who = entry.from === '' ? '' : ` · ${entry.from}`
+    return {
+      ok: true,
+      entry,
+      book,
+      text: `${label}记到《${book.title}》上了${who}${where}，这本共 ${readingEntriesOf(book.id).length} 条。`,
+    }
+  }
+
+  /** 改状态/作者；找不到书就报错，不新建。 */
+  function updateReadingBook(ref, { author, status, now = new Date() } = {}) {
+    const book = findReadingBook(ref)
+    if (book === null) return { ok: false, text: `书单里没有「${String(ref ?? '').trim()}」。` }
+    const applied = []
+    if (author !== undefined) {
+      book.author = String(author).trim().slice(0, READING_AUTHOR_MAX)
+      applied.push(`作者 ${book.author}`)
+    }
+    if (status !== undefined) {
+      const next = normalizeReadingStatus(status)
+      if (next === null) return { ok: false, text: `认不出「${String(status)}」是哪种状态，用 想读/在读/读完。` }
+      book.status = next
+      if (next === 'reading' && book.startedDay === '') book.startedDay = dateKeyOf(now)
+      if (next === 'done') book.doneDay = dateKeyOf(now)
+      applied.push(READING_STATUS_LABELS[next])
+    }
+    if (applied.length === 0) return { ok: false, text: '要改什么？作者或者状态（想读/在读/读完）。' }
+    saveReadingStore(reading)
+    return {
+      ok: true,
+      book,
+      text: `《${book.title}》已更新：${applied.join('，')}。${book.status === 'done' ? `读完那天起可以写读后感了，说「给这本书起个读后感草稿」我就拼一份。` : ''}`,
+    }
+  }
+
+  function dropReadingRef(ref) {
+    const s = String(ref ?? '').trim()
+    if (s === '') return { ok: false, text: '要删哪一条？给个序号或关键词。' }
+    const byId = reading.entries.find((entry) => entry.id === s)
+    if (byId) {
+      reading.entries = reading.entries.filter((entry) => entry.id !== byId.id)
+      saveReadingStore(reading)
+      return { ok: true, text: `删掉了这条${READING_KIND_LABELS[byId.kind]}：${byId.text.slice(0, 60)}` }
+    }
+    const hits = reading.entries.filter((entry) => entry.text.includes(s))
+    if (hits.length === 0) return { ok: false, text: `没找到「${s}」这条记录。` }
+    if (hits.length > 1) {
+      const lines = [`「${s}」对上了 ${hits.length} 条，说细一点：`]
+      for (const hit of hits.slice(0, 6)) {
+        lines.push(`  · ${READING_KIND_LABELS[hit.kind]}（${hit.day}）：${hit.text.slice(0, 40)}`)
+      }
+      return { ok: false, text: lines.join('\n') }
+    }
+    reading.entries = reading.entries.filter((entry) => entry.id !== hits[0].id)
+    saveReadingStore(reading)
+    return { ok: true, text: `删掉了这条${READING_KIND_LABELS[hits[0].kind]}：${hits[0].text.slice(0, 60)}` }
+  }
+
+  /** 面板与 API 用的全量快照：按书分组 + 统计。 */
+  function readingApiState() {
+    const counts = { quote: 0, note: 0, thought: 0 }
+    for (const entry of reading.entries) counts[entry.kind] = (counts[entry.kind] ?? 0) + 1
+    const groups = reading.books
+      .map((book) => {
+        const entries = readingEntriesOf(book.id)
+        return {
+          id: book.id,
+          title: book.title,
+          author: book.author,
+          status: book.status,
+          startedDay: book.startedDay,
+          doneDay: book.doneDay,
+          createdAt: book.createdAt,
+          entries: entries.map((entry) => ({
+            id: entry.id,
+            kind: entry.kind,
+            text: entry.text,
+            from: entry.from,
+            page: entry.page,
+            day: entry.day,
+            createdAt: entry.createdAt,
+          })),
+          counts: {
+            quote: entries.filter((entry) => entry.kind === 'quote').length,
+            note: entries.filter((entry) => entry.kind === 'note').length,
+            thought: entries.filter((entry) => entry.kind === 'thought').length,
+          },
+        }
+      })
+      .sort((a, b) => {
+        // 在读的排前面，其余按最近一条记录的时间倒序
+        const aReading = a.status === 'reading' ? 0 : 1
+        const bReading = b.status === 'reading' ? 0 : 1
+        if (aReading !== bReading) return aReading - bReading
+        const aLast = a.entries.length === 0 ? a.createdAt : a.entries[a.entries.length - 1].createdAt
+        const bLast = b.entries.length === 0 ? b.createdAt : b.entries[b.entries.length - 1].createdAt
+        return bLast - aLast
+      })
+    return {
+      ok: true,
+      books: groups,
+      counts,
+      stats: {
+        books: reading.books.length,
+        reading: reading.books.filter((book) => book.status === 'reading').length,
+        done: reading.books.filter((book) => book.status === 'done').length,
+        want: reading.books.filter((book) => book.status === 'want').length,
+        entries: reading.entries.length,
+        quote: counts.quote,
+        note: counts.note,
+        thought: counts.thought,
+      },
+    }
+  }
+
+  /** 对话里回执用的一行：在读几本、最近那本是什么、共多少条。 */
+  function readingBriefText() {
+    const state = readingApiState()
+    const s = state.stats
+    if (s.books === 0) {
+      return '读书记还是空的。说一句「我开始读《书名》了」，我就把它收进书单；之后看到好句子就说「摘一句：……」。'
+    }
+    const current = currentReadingBook()
+    const head = `读书记：${s.reading} 本在读、${s.done} 本读完，摘录 ${s.quote} 条、旁注 ${s.note} 条、想法 ${s.thought} 条。`
+    const tail = current === null ? '' : `\n最近在读《${current.title}》，已记 ${readingEntriesOf(current.id).length} 条。`
+    return head + tail
+  }
+
+  /** 某本书的清单：给「这本书记了什么」用。 */
+  function readingBookText(ref) {
+    const book = String(ref ?? '').trim() === '' ? currentReadingBook() : findReadingBook(ref)
+    if (book === null) {
+      return String(ref ?? '').trim() === ''
+        ? '还没有在读的书。先说「我开始读《书名》了」。'
+        : `书单里没有「${String(ref).trim()}」。`
+    }
+    const entries = readingEntriesOf(book.id)
+    const lines = [`《${book.title}》${book.author === '' ? '' : ` · ${book.author}`}（${READING_STATUS_LABELS[book.status]}）`]
+    if (book.startedDay !== '') lines.push(`开始：${book.startedDay}${book.doneDay === '' ? '' : `　读完：${book.doneDay}`}`)
+    if (entries.length === 0) {
+      lines.push('这本还没记东西。看到好句子说「摘一句：……」，或者「书友说：……」。')
+      return lines.join('\n')
+    }
+    const counts = { quote: 0, note: 0, thought: 0 }
+    for (const entry of entries) counts[entry.kind] += 1
+    lines.push(`共 ${entries.length} 条：摘录 ${counts.quote}、旁注 ${counts.note}、想法 ${counts.thought}。`)
+    for (const entry of entries) {
+      const who = entry.from === '' ? '' : `${entry.from}：`
+      const page = entry.page === '' ? '' : `（${entry.page}）`
+      lines.push(`  · [${READING_KIND_LABELS[entry.kind]}] ${who}${entry.text}${page}`)
+    }
+    return lines.join('\n')
+  }
+
+  /** 全部书单，按状态分组，一行一本。 */
+  function readingShelfText() {
+    if (reading.books.length === 0) return readingBriefText()
+    const groups = { reading: [], done: [], want: [] }
+    for (const book of reading.books) groups[book.status].push(book)
+    const lines = [
+      `书单：${reading.books.length} 本（在读 ${groups.reading.length}、读完 ${groups.done.length}、想读 ${groups.want.length}）`,
+    ]
+    for (const status of ['reading', 'want', 'done']) {
+      const list = groups[status]
+      if (list.length === 0) continue
+      lines.push('')
+      lines.push(`【${READING_STATUS_LABELS[status]}】`)
+      for (const book of list) {
+        const n = readingEntriesOf(book.id).length
+        const author = book.author === '' ? '' : ` · ${book.author}`
+        const done = status === 'done' && book.doneDay !== '' ? `（${book.doneDay} 读完）` : ''
+        lines.push(`  · 《${book.title}》${author}${done}${n === 0 ? '' : `，${n} 条记录`}`)
+      }
+    }
+    return lines.join('\n')
+  }
+
   function doStatus(now = new Date()) {
     const key = dateKeyOf(now)
     const entry = dayEntry(store, key)
@@ -3308,6 +3760,82 @@ export function apply(ctx) {
     } })
   })
 
+  const READING_API_PREFIX = '/dsh-gongwei/api/reading'
+
+  whenService(['webServer'], 'gongwei: reading api', (web) => {
+    if (typeof web.register !== 'function') return () => {}
+    return web.register({ kind: 'prefix', path: READING_API_PREFIX, handler: async (req, res) => {
+      if (rejected(req, res)) return
+      const url = new URL(req.url ?? READING_API_PREFIX, 'http://127.0.0.1')
+      const tail = url.pathname.slice(READING_API_PREFIX.length).replace(/^\//, '')
+      const id = tail === '' ? '' : decodeURIComponent(tail)
+      const method = String(req.method ?? 'GET').toUpperCase()
+      try {
+        if (method === 'GET' && id === '') {
+          json(res, 200, readingApiState())
+          return
+        }
+        if (method === 'POST' && id === '') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const op = String(body.op ?? 'entry')
+          let result
+          if (op === 'book') result = addReadingBook(body.title, { author: body.author ?? '', status: body.status ?? null })
+          else if (op === 'status') result = updateReadingBook(body.book ?? body.bookId ?? '', { status: body.status })
+          else result = addReadingEntry(body.kind ?? 'quote', body.text, {
+            bookRef: body.book ?? body.bookId ?? '',
+            from: body.from ?? '',
+            page: body.page ?? '',
+          })
+          if (!result.ok) {
+            json(res, 200, { ok: false, error: result.text })
+            return
+          }
+          json(res, 200, { ...readingApiState(), message: result.text })
+          return
+        }
+        if (id !== '' && (method === 'PATCH' || method === 'PUT')) {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const entry = reading.entries.find((item) => item.id === id)
+          if (entry) {
+            if (typeof body.text === 'string') {
+              const clean = String(body.text).trim()
+              if (clean === '') {
+                json(res, 200, { ok: false, error: '内容不能为空。' })
+                return
+              }
+              entry.text = clean.slice(0, READING_TEXT_MAX)
+            }
+            if (typeof body.page === 'string') entry.page = body.page.trim().slice(0, READING_PAGE_MAX)
+            if (typeof body.from === 'string') entry.from = body.from.trim().slice(0, READING_AUTHOR_MAX)
+            if (typeof body.kind === 'string' && READING_KINDS.includes(body.kind)) entry.kind = body.kind
+            saveReadingStore(reading)
+            json(res, 200, readingApiState())
+            return
+          }
+          const result = updateReadingBook(id, { author: body.author, status: body.status })
+          if (!result.ok) {
+            json(res, 200, { ok: false, error: result.text })
+            return
+          }
+          json(res, 200, readingApiState())
+          return
+        }
+        if (id !== '' && method === 'DELETE') {
+          const result = dropReadingRef(id)
+          if (!result.ok) {
+            json(res, 200, { ok: false, error: result.text })
+            return
+          }
+          json(res, 200, readingApiState())
+          return
+        }
+        json(res, 405, { ok: false, error: '不支持的方法。' })
+      } catch (error) {
+        json(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    } })
+  })
+
   function weeklyBubble(now, saved = false) {
     const stats = weekStats(store, now)
     return [saved ? '本周回顾已归档' : '本周回顾',
@@ -3851,6 +4379,15 @@ export function apply(ctx) {
             'action=weekend_trend 看趋势：记录了几个周末、哪一类最多、最近连续几个周末有记录；' +
             'action=weekend_drop 删掉一条周末记录或一条灵感，ref 是序号或关键词。' +
             'action=docx_sync 把学习记录、感想、周末小变化同步到 Word 汇总文件（先要用 config 的 docx_file 设好路径）：docx_mode=append 只追加（默认，保留你在 Word 里手改过的措辞），docx_mode=rebuild 整份重建（会覆盖手改，慎用）。' +
+            '读书记（书、摘录、旁注、想法分四层）：' +
+            'action=book_add 收一本进书单，text=书名，可选 author，可选 status（reading 在读 / done 读完 / want 想读）；同名书不会重复收，只说作者/状态时也用它更新；' +
+            'action=book_quote 记一句书里的原句（作者说的话），text 一字不改地贴原文，可选 book 指定书名（不填接最近在读那本），可选 page（页码/位置）；' +
+            'action=book_note 记一条书友评论（别人说的话），text 是那位书友的原话或概述，可选 from 写是谁说的，可选 book / page；' +
+            'action=book_thought 记一条用户自己的想法/判断/联想，text 是想说的内容，可选 book / page；' +
+            'action=book_status 改一本书的状态，ref 或 book 指哪本，status=reading/done/want；' +
+            'action=book_show 看一本书记了什么（不填 book 就看书单概览），阅读全文用；' +
+            'action=book_drop 删一条读书记录，ref 是关键词。' +
+            '用户说「我开始读 X 了」「这本书读完了」「摘一句」「书里有句」「书友说」「我觉得这本书」时用这些 action；摘录必须保留原文，不要改写、不要替我归纳——我的总结放 book_thought。' +
             '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」「周末小变化」「这周末我…」「记个周末灵感」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
           parameters: {
             type: 'object',
@@ -3882,6 +4419,13 @@ export function apply(ctx) {
                   'weekend_trend',
                   'weekend_drop',
                   'docx_sync',
+                  'book_add',
+                  'book_quote',
+                  'book_note',
+                  'book_thought',
+                  'book_status',
+                  'book_show',
+                  'book_drop',
                 ],
                 description: '要执行的动作。',
               },
@@ -3910,7 +4454,19 @@ export function apply(ctx) {
               },
               ref: {
                 type: 'string',
-                description: 'action=plan_done / plan_undo / plan_drop / plan_note / weekend_drop 时指哪一条：序号（1 起，取自列表输出）或正文关键词。',
+                description: 'action=plan_done / plan_undo / plan_drop / plan_note / weekend_drop / book_status / book_drop 时指哪一条：序号（1 起，取自列表输出）或正文关键词。',
+              },
+              book: {
+                type: 'string',
+                description: 'action=book_quote / book_note / book_thought / book_status / book_show：哪本书（书名，可以只写其中几个字），不填就是最近在读那本。',
+              },
+              author: { type: 'string', description: 'action=book_add：作者，可选。' },
+              from: { type: 'string', description: 'action=book_note：这条评论是谁说的（书友昵称/楼层之类），可选。' },
+              page: { type: 'string', description: 'action=book_quote / book_note / book_thought：页码或阅读位置，可选，不强制。' },
+              book_status: {
+                type: 'string',
+                enum: ['reading', 'done', 'want'],
+                description: 'action=book_add / book_status：reading 在读、done 读完、want 想读。',
               },
               style: {
                 type: 'string',
@@ -4078,7 +4634,32 @@ export function apply(ctx) {
               if (!result.ok) return `Word 同步失败（${mode}）：${result.error ?? `退出码 ${result.code}`}。可以稍后再试，或者看看 python-docx 是否还在。`
               return `已${mode === 'rebuild' ? '重建' : '追加'}到 ${store.config.docxFile}。`
             }
-            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync。`
+            if (action === 'book_add') {
+              const result = addReadingBook(args?.text, { author: args?.author ?? '', status: args?.book_status ?? null })
+              if (result.ok) await say(`收进书单：${result.book.title}`)
+              return result.text
+            }
+            if (action === 'book_quote' || action === 'book_note' || action === 'book_thought') {
+              const kind = action === 'book_quote' ? 'quote' : action === 'book_note' ? 'note' : 'thought'
+              const result = addReadingEntry(kind, args?.text, {
+                bookRef: args?.book ?? '',
+                from: args?.from ?? '',
+                page: args?.page ?? '',
+              })
+              if (result.ok) await say(result.text)
+              return result.text
+            }
+            if (action === 'book_status') {
+              const result = updateReadingBook(args?.book ?? args?.ref ?? '', { status: args?.book_status })
+              if (result.ok) await say(result.text)
+              return result.text
+            }
+            if (action === 'book_show') {
+              const target = String(args?.book ?? '').trim()
+              return target === '' ? readingShelfText() : readingBookText(target)
+            }
+            if (action === 'book_drop') return dropReadingRef(args?.ref ?? args?.text).text
+            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync / book_add / book_quote / book_note / book_thought / book_status / book_show / book_drop。`
           },
         })
   })
@@ -4095,7 +4676,7 @@ export function apply(ctx) {
   const VERB_TABLE = [
     ['想学', ['想学', '想学习', '学', 'learn', 'plan', 'add', '添加', '加', '新增', '记到池子', '丢进池子']],
     ['记', ['记', '记录', 'log', '记一下', '记一笔', '记一条', '记下']],
-    ['感想', ['感想', '想', 'think', '想法']],
+    ['感想', ['感想', '想', 'think']],
     ['打卡', ['打卡', 'checkin', '签到', '到了']],
     ['池子', ['池子', '计划', 'plan-list', 'list', '清单']],
     ['今天', ['今天', 'today']],
@@ -4106,6 +4687,12 @@ export function apply(ctx) {
     ['状态', ['状态', 'status', '战绩']],
     ['周报', ['周报', 'week', '统计']],
     ['公众号', ['公众号', 'article', '成文']],
+    ['读', ['读', '书', '开始读', '书单', 'reading']],
+    ['摘', ['摘', '摘录', '摘一句', 'quote', '原文']],
+    ['旁注', ['旁注', '书友', '评论', 'note']],
+    ['想法', ['想法', '书想法', '读后感', 'book-thought']],
+    ['读完了', ['读完了', '读完', '看完这本书', 'book-done']],
+    ['书记', ['这本', '书记', 'book-show']],
   ]
 
   /** 动词别名 → 规范动词，长的在前，保证最长匹配。 */
@@ -4113,8 +4700,8 @@ export function apply(ctx) {
     aliases.map((alias) => [alias.toLowerCase(), canonical]),
   ).sort((a, b) => b[0].length - a[0].length)
 
-  /** 动词后面可能跟着的分隔符：空白、冒号（半角/全角）、逗号、顿号、破折号。 */
-  const SEPARATOR = /^[\s:：,，、\-—]+/
+  /** 动词后面可能跟着的分隔符：空白、冒号（半角/全角）、逗号、顿号、破折号、书名号。 */
+  const SEPARATOR = /^[\s:：,，、\-—《》「」『』]+/
 
   function parseCommand(raw) {
     let rest = String(raw ?? '').trim()
@@ -4140,8 +4727,8 @@ export function apply(ctx) {
     return commands.register({
           name: 'gongwei',
           description:
-            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号',
-          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号' },
+            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>',
+          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号 / 读 <书名> / 摘 <原文> / 旁注 / 想法 / 读完了' },
           handler: async (invocation) => {
             const { verb, text, unknown } = parseCommand(invocation?.rawInput)
             if (verb === '' && unknown) {
@@ -4201,9 +4788,42 @@ export function apply(ctx) {
               const { markdown, file } = doReport(new Date(), 'article')
               return { kind: 'success', text: `${markdown}\n\n（已写入 ${file}）` }
             }
+            if (verb === '读') {
+              // 分不清「开始读一本」还是「查看书单」时：有内容就是收书，没内容就报书单。
+              if (text === '') return { kind: 'success', text: readingShelfText() }
+              const result = addReadingBook(text, {})
+              if (result.ok) await say(`收进书单：${result.book.title}`)
+              return result.ok ? { kind: 'success', text: result.text } : { kind: 'error', text: result.text }
+            }
+            if (verb === '摘') {
+              if (text === '') return { kind: 'error', text: '把要摘的原句写在后面：/gongwei 摘 <原文>' }
+              const result = addReadingEntry('quote', text, {})
+              if (result.ok) await say(result.text)
+              return result.ok ? { kind: 'success', text: result.text } : { kind: 'error', text: result.text }
+            }
+            if (verb === '旁注') {
+              if (text === '') return { kind: 'error', text: '把书友那条评论写在后面：/gongwei 旁注 <内容>' }
+              const result = addReadingEntry('note', text, {})
+              if (result.ok) await say(result.text)
+              return result.ok ? { kind: 'success', text: result.text } : { kind: 'error', text: result.text }
+            }
+            if (verb === '想法') {
+              if (text === '') return { kind: 'error', text: '把你的想法写在后面：/gongwei 想法 <内容>' }
+              const result = addReadingEntry('thought', text, {})
+              if (result.ok) await say(result.text)
+              return result.ok ? { kind: 'success', text: result.text } : { kind: 'error', text: result.text }
+            }
+            if (verb === '读完了') {
+              const result = updateReadingBook(text === '' ? '' : text, { status: 'done' })
+              if (result.ok) await say(result.text)
+              return result.ok ? { kind: 'success', text: result.text } : { kind: 'error', text: result.text }
+            }
+            if (verb === '书记') {
+              return { kind: 'success', text: text === '' ? readingShelfText() : readingBookText(text) }
+            }
             return {
               kind: 'error',
-              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号',
+              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>。读书记的面板在设置 → 读书记。',
             }
           },
         })
