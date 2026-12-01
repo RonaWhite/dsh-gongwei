@@ -4,6 +4,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { spawnSync } from 'node:child_process'
 
 let pass = 0
 let fail = 0
@@ -1057,6 +1058,89 @@ try {
 }
 fs.rmSync(homeK, { recursive: true, force: true })
 
+/* ── 相位 K2：昨天的感想全是「周末家里的事」时，别把它当成今天能做的事 ── */
+// 真机翻过的车：11-30 记了一堆周末大扫除、「开始享受做家务」，12-01 早上打卡气泡
+// 问「昨天你提到「开始享受做家务」，今天要不要先动它？」——人在工位，家务做不了。
+// 规则：生活场景词（家务/厨房/打扫/宝子…）重罚、纯感受词减分、总分不够就退回池子。
+console.log('\n[K2] 生活场景不硬凑成今日待办')
+const homeK2 = fs.mkdtempSync(path.join(os.tmpdir(), 'gongwei-k2-'))
+process.env.DSH_HOME = homeK2
+{
+  const b2 = await import(`./index.js?k2a=1`)
+  const bi = b2.__test.bestIntent
+  const house = bi(['开始享受做家务：边听歌边做能放空大脑，每做完一块特别有成就感'])
+  check('家务感悟不算今日打算', house === null || house.score < 3, house)
+  const plan = bi(['今天想了很多，明天要把记账小程序的表结构先定下来。'])
+  check('明确打算仍然够分', Boolean(plan) && plan.score >= 3, plan)
+  const quoted = bi(['鱼皮那句"站在巨人的肩膀上"很对，要开发的东西很多'])
+  check('引用别人的话压低分', quoted === null || quoted.score < 3, quoted)
+  const work = bi(['准备把论文第三章的实验数据重新跑一遍'])
+  check('工位正事优先', Boolean(work) && work.score >= 3, work)
+}
+const prevK2 = backWorkdays(1)[0]
+const seedK2 = { version: 1, config: {}, days: {}, flags: {}, meta: {}, plans: [] }
+if (prevK2) {
+  seedK2.days[keyOf(prevK2)] = {
+    checkin: '09:40',
+    checkinTs: prevK2.getTime(),
+    entries: [{ at: '20:00', ts: prevK2.getTime() + 9 * 3_600_000, text: '周末大扫除：厨房、厕所、卧室全清理，清掉过期食物。' }],
+    thoughts: [{ at: '21:00', ts: prevK2.getTime() + 10 * 3_600_000, text: '开始享受做家务，边听歌边做能放空，每做完一块都有成就感。' }],
+  }
+}
+seedK2.plans = [
+  {
+    id: 'pk2-1',
+    text: '把 RetNet 的 cache 机制搞明白',
+    note: '',
+    source: 'chat',
+    done: false,
+    createdAt: Date.now() - 86_400_000,
+    doneAt: null,
+    doneDay: null,
+    planLogTs: null,
+  },
+]
+fs.mkdirSync(path.join(homeK2, 'dsh-gongwei'), { recursive: true })
+fs.writeFileSync(path.join(homeK2, 'dsh-gongwei', 'state.json'), JSON.stringify(seedK2, null, 2))
+{
+  const logsK2 = []
+  const k2 = makeCtx(logsK2, null, makeWebServer(), makeConnection())
+  const originalFetch2 = globalThis.fetch
+  const fetchesK2 = []
+  const bodiesK2 = []
+  let fired2 = false
+  globalThis.fetch = async (url, init) => {
+    fetchesK2.push(String(url))
+    if (String(url).includes('/menu/events')) {
+      await new Promise((r) => setTimeout(r, 150))
+      const events = fired2 ? {} : { 打个卡: 'main' }
+      fired2 = true
+      return { text: async () => JSON.stringify({ ok: true, events }) }
+    }
+    if (String(url).includes('/config')) return { text: async () => JSON.stringify({ main: {} }) }
+    if (String(url).includes('/broadcast') && init?.body) {
+      try {
+        bodiesK2.push(JSON.parse(init.body))
+      } catch {}
+    }
+    return { text: async () => JSON.stringify({ ok: true }) }
+  }
+  try {
+    const pluginK2 = await import('./index.js?k2b=1')
+    pluginK2.apply(k2.ctx)
+    await new Promise((r) => setTimeout(r, 400))
+    const voice2 = bodiesK2.find((b) => b?.speak === true)
+    check('K2 打卡确实发了配音请求', Boolean(voice2), bodiesK2)
+    const say2 = voice2?.text ?? ''
+    check('K2 不把家务当成今日待办', say2 !== '' && !say2.includes('家务'), say2)
+    check('K2 退回池子提示', say2.includes('池子'), say2)
+    teardown(k2.disposers)
+  } finally {
+    globalThis.fetch = originalFetch2
+  }
+}
+fs.rmSync(homeK2, { recursive: true, force: true })
+
 /* ── 相位 L：「想学的」⇄ 桌宠待办 双向合并 ── */
 // 用内存里的一份假待办列表模拟 dsh-pet 的 /todos HTTP 接口（create/update/remove 都照
 // 它的语义：update 推 updatedAt、remove 幂等）。这样既能验证投影/收养/回写/清理，
@@ -1603,6 +1687,148 @@ check('后注册的工具真的能打卡', checkinO.includes('打卡') || checki
 
 teardown(o.disposers)
 fs.rmSync(homeO, { recursive: true, force: true })
+
+/* ── 相位 P：周末小变化（与打卡并列的第二条线） ── */
+// 固定时钟是周五 2026-11-20，所以「最近一个周末」是 11-15（周日）。
+console.log('\n[P] 周末小变化')
+const homeP = fs.mkdtempSync(path.join(os.tmpdir(), 'gongwei-p-'))
+process.env.DSH_HOME = homeP
+const logsP = []
+const webP = makeWebServer()
+const p = makeCtx(logsP, null, webP, makeConnection())
+const pluginP = await import(`./index.js?p=1`)
+pluginP.apply(p.ctx)
+await new Promise((r) => setTimeout(r, 150))
+
+const toolP = p.registered.tools.find((t) => t.name === 'gongwei')
+const callP = (args) => toolP.execute(args, {})
+const WEEKEND_FILE_P = path.join(homeP, 'dsh-gongwei', 'weekend-changes.json')
+const readW = () => JSON.parse(fs.readFileSync(WEEKEND_FILE_P, 'utf8'))
+const secP = p.registered.sections.find((s) => s.name === 'gongwei-memory')
+
+// ① 空状态：给引导语，而且不为了「空」去建文件
+const emptyListP = await callP({ action: 'weekend_list' })
+check('空周末给引导语', emptyListP.includes('还是空的'), emptyListP)
+check('空状态不建数据文件', !fs.existsSync(WEEKEND_FILE_P))
+
+// ② 记一条：默认归到上一个周末，分类落盘
+const addP = await callP({ action: 'weekend_log', text: '把厨房和厨台清出来了', type: '家务' })
+check('weekend_log 有回执', addP.includes('记下了'), addP)
+check('weekend_log 落盘到独立文件', fs.existsSync(WEEKEND_FILE_P) && readW().items.length === 1, readW())
+check('weekend_log 归到上个周末', readW().items[0].weekendId === '2026-11-15', readW().items[0].weekendId)
+check('weekend_log 分类落盘', readW().items[0].type === '家务', readW().items[0].type)
+
+// ③ 分类不认识就归「其他」，不拒收（收的是生活，不是分类）
+await callP({ action: 'weekend_log', text: '开始自己做饭', type: '吃饭' })
+check('陌生分类归其他', readW().items[1].type === '其他', readW().items[1].type)
+
+// ④ 空正文被拒
+const emptyLogP = await callP({ action: 'weekend_log', text: '   ' })
+check('空变化被拒', emptyLogP.includes('空的'), emptyLogP)
+
+// ⑤ 工作日灵感先进草稿箱
+const ideaP = await callP({ action: 'weekend_idea', text: '下周末试两道新菜' })
+check('灵感进草稿箱', ideaP.includes('草稿箱') && readW().ideas.length === 1, ideaP)
+const listP = await callP({ action: 'weekend_list' })
+check('列表带出待并灵感', listP.includes('待并入的灵感') && listP.includes('新菜'), listP)
+
+// ⑥ 总评
+const sumP = await callP({ action: 'weekend_summary', text: '这周末把生活捏回了一点' })
+check('总评有回执', sumP.includes('总评'), sumP)
+check('总评落盘', typeof readW().summaries['2026-11-15'] === 'string', readW().summaries)
+
+// ⑦ 趋势
+const trendP = await callP({ action: 'weekend_trend' })
+check('趋势有分类统计', trendP.includes('分类：') && trendP.includes('家务'), trendP)
+
+// ⑧ 把草稿箱并进最近一个周末
+const pullP = await callP({ action: 'weekend_pull' })
+check('并入灵感成功', pullP.includes('1 条灵感'), pullP)
+check('并入后草稿清空、条目 +1', readW().ideas.length === 0 && readW().items.length === 3, readW())
+check('并入的条目标了来源', readW().items.some((x) => x.source === 'weekday_idea'))
+check('并入后不能重复并', (await callP({ action: 'weekend_pull' })).includes('空的'))
+
+// ⑨ 周五周报要带出草稿箱里的灵感：看了才想得起来周末去做
+await callP({ action: 'weekend_idea', text: '下周末试两道新菜' })
+
+// ⑩ 删一条（按序号）
+const beforeDropP = readW().items.length
+const dropP = await callP({ action: 'weekend_drop', ref: '1' })
+check('按序号删成功', dropP.includes('删掉了') && readW().items.length === beforeDropP - 1, dropP)
+
+// ⑩ 记忆段带出最近一个周末
+const memP = secP.text()
+check('记忆段带出周末小变化', memP.includes('周末的小变化'), memP.slice(-500))
+
+// ⑪ 周报加一栏：固定周五，上周周末就是 11-15
+const weekP = await callP({ action: 'week', style: 'stat' })
+check('统计周报带周末小变化栏', weekP.includes('## 周末小变化（上周）'), weekP.slice(-900))
+check('统计周报带出草稿箱灵感', weekP.includes('## 周末灵感（草稿箱）') && weekP.includes('新菜'), weekP.slice(-700))
+const articleP = await callP({ action: 'week', style: 'article' })
+check('成文周报也带周末一栏', articleP.includes('## 周末的小变化'), articleP.slice(-900))
+check('成文周报也带出草稿箱灵感', articleP.includes('## 周末灵感') && articleP.includes('新菜'), articleP.slice(-700))
+
+// ⑫ HTTP 接口：面板第三个页签读的就是它
+const routeP = webP.routes.find((r) => r.path === '/dsh-gongwei/api/weekend')
+check('注册了周末路由', routeP !== undefined, webP.routes.map((r) => r.path))
+const getP = await callRoute(routeP)
+check('GET 周末 ok', getP.json?.ok === true && Array.isArray(getP.json?.weekends), getP.json)
+const preIdeas = readW().ideas.length
+const postP = await callRoute(routeP, { method: 'POST', body: { op: 'idea', text: '面板里加的灵感' } })
+check('POST 灵感成功', postP.json?.ok === true && postP.json.ideas.length === preIdeas + 1, postP.json)
+const postedIdea = postP.json.ideas.find((x) => x.text === '面板里加的灵感')
+const delP = await callRoute(routeP, {
+  method: 'DELETE',
+  path: `/dsh-gongwei/api/weekend/${encodeURIComponent(postedIdea.id)}`,
+})
+check('DELETE 灵感成功', delP.json?.ok === true && delP.json.ideas.length === preIdeas, delP.json)
+
+teardown(p.disposers)
+fs.rmSync(homeP, { recursive: true, force: true })
+
+/* ── 相位 Q：学习记录汇总到 Word ── */
+console.log('\n[Q] Word 汇总')
+// 没有 python-docx 的环境跳过内容断言，只验证「没配路径时给引导」这类不依赖 python 的行为
+const hasPythonQ = (() => {
+  try {
+    return spawnSync(process.env.GONGWEI_PYTHON || 'python', ['-c', 'import docx'], { stdio: 'ignore' }).status === 0
+  } catch {
+    return false
+  }
+})()
+const homeQ = fs.mkdtempSync(path.join(os.tmpdir(), 'gongwei-q-'))
+process.env.DSH_HOME = homeQ
+const logsQ = []
+const q = makeCtx(logsQ)
+const pluginQ = await import(`./index.js?q=1`)
+pluginQ.apply(q.ctx)
+await new Promise((r) => setTimeout(r, 150))
+const toolQ = q.registered.tools.find((t) => t.name === 'gongwei')
+const callQ = (args) => toolQ.execute(args, {})
+const docxQ = path.join(homeQ, 'out', '学习记录与感想-2026.docx')
+
+const noFileQ = await callQ({ action: 'docx_sync' })
+check('没配 Word 路径时给引导', noFileQ.includes('还没设置'), noFileQ)
+
+await callQ({ action: 'config', docx_file: docxQ })
+check('Word 路径写进配置', JSON.parse(fs.readFileSync(path.join(homeQ, 'dsh-gongwei', 'state.json'), 'utf8')).config.docxFile === docxQ)
+
+const rebuildQ = await callQ({ action: 'docx_sync', docx_mode: 'rebuild' })
+check('docx_sync rebuild 有回执', hasPythonQ ? rebuildQ.includes('已重建') : true, rebuildQ)
+check('rebuild 生成了 docx 文件', hasPythonQ ? fs.existsSync(docxQ) && fs.statSync(docxQ).size > 1000 : true)
+
+await callQ({ action: 'log', text: '冒烟测试：这条要进 Word' })
+// 等插件自己的防抖同步先跑完，避免和下面手动 append 抢同一个文件
+await new Promise((r) => setTimeout(r, 1700))
+const appendQ = await callQ({ action: 'docx_sync', docx_mode: 'append' })
+check('docx_sync append 有回执', hasPythonQ ? appendQ.includes('已追加') : true, appendQ)
+check('追加后文件还在', hasPythonQ ? fs.existsSync(docxQ) : true)
+
+await callQ({ action: 'config', docx_file: '' })
+check('关掉 Word 路径后回到引导', (await callQ({ action: 'docx_sync' })).includes('还没设置'))
+
+teardown(q.disposers)
+fs.rmSync(homeQ, { recursive: true, force: true })
 
 fs.rmSync(homeB, { recursive: true, force: true })
 fs.rmSync(homeC, { recursive: true, force: true })

@@ -14,6 +14,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createImNotifier } from './im-notifier.mjs'
 
 export const name = 'dsh-gongwei'
@@ -143,6 +145,194 @@ function prevWorkday(d) {
   return x
 }
 
+/* ────────────────────────── 周末小变化：归属与分类 ────────────────────────── */
+
+/** 五个固定分类。故意少：分类一多，记录就先变成整理术，最后没人记。 */
+const WEEKEND_TYPES = ['家务', '作息', '关系', '心态', '其他']
+const WEEKEND_TEXT_MAX = 300
+/** 原话是用户自己发的整段字，比提炼条目长得多，单独给上限。 */
+const WEEKEND_RAW_MAX = 4000
+/** 只挡失控，正常一两年也到不了。 */
+const WEEKEND_MAX = 2000
+
+/** 用户随口说的分类往五类里收；收不进去就放「其他」，绝不因为分类名不标准就拒收。 */
+const WEEKEND_TYPE_ALIASES = {
+  健康: '心态',
+  身体: '心态',
+  运动: '心态',
+  锻炼: '心态',
+  学习: '其他',
+  生活: '其他',
+  做饭: '家务',
+  打扫: '家务',
+  收拾: '家务',
+  感情: '关系',
+  对象: '关系',
+  家人: '关系',
+  朋友: '关系',
+  睡眠: '作息',
+  早起: '作息',
+  熬夜: '作息',
+  拖延: '心态',
+  情绪: '心态',
+}
+
+function normalizeWeekendType(raw) {
+  const s = String(raw ?? '').trim()
+  if (s === '') return '其他'
+  if (WEEKEND_TYPES.includes(s)) return s
+  for (const [alias, type] of Object.entries(WEEKEND_TYPE_ALIASES)) {
+    if (s.includes(alias)) return type
+  }
+  return '其他'
+}
+
+/**
+ * 某一天「属于或最近」的那个周末的周日（weekendId）。
+ *
+ * 周六/周日算「这个周末」（周日是尾），周一到周五算「上一个周末」。
+ * 周一是主记录日：11-30 周一 → 11-29 周日 → 卡片标签 11-28 ~ 11-29。
+ */
+function weekendIdOf(d) {
+  const x = new Date(d.getFullYear(), d.getMonth(), d.getDate())
+  const day = x.getDay()
+  if (day === 0) return dateKeyOf(x)
+  if (day === 6) {
+    x.setDate(x.getDate() + 1)
+    return dateKeyOf(x)
+  }
+  x.setDate(x.getDate() - day)
+  return dateKeyOf(x)
+}
+
+/** weekendId（周日）→ 人看的一行：2026-11-28 ~ 11-29。 */
+function weekendLabel(id) {
+  const sunday = dateOfKey(id)
+  const saturday = new Date(sunday.getFullYear(), sunday.getMonth(), sunday.getDate() - 1)
+  return `${dateKeyOf(saturday)} ~ ${pad2(sunday.getMonth() + 1)}-${pad2(sunday.getDate())}`
+}
+
+/** 某个周一之前那个周末的周日 key（周报里「上个周末」用）。 */
+function weekendBeforeWeek(start) {
+  const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() - 1)
+  return dateKeyOf(d)
+}
+
+function emptyWeekendStore() {
+  return { version: 1, seq: 0, items: [], ideas: [], summaries: {}, summaryRaws: {}, raws: {} }
+}
+
+/** 显式指定「哪个周末」时用：接受 YYYY-MM-DD，归一到那个周末的周日 key。 */
+function parseWeekendDate(raw) {
+  if (raw === null || raw === undefined || raw === '') return null
+  const s = String(raw).trim()
+  if (!/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return null
+  const [y, m, d] = s.split('-').map(Number)
+  const dt = new Date(y, m - 1, d)
+  if (!Number.isFinite(dt.getTime())) return null
+  return weekendIdOf(dt)
+}
+
+function parseWeekendItem(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const text = String(raw.text ?? '').trim()
+  if (text === '') return null
+  const created = Number(raw.createdAt)
+  return {
+    id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : `w-${created || 0}`,
+    weekendId: typeof raw.weekendId === 'string' ? raw.weekendId : '',
+    date: typeof raw.date === 'string' ? raw.date : '',
+    type: normalizeWeekendType(raw.type),
+    text: text.slice(0, WEEKEND_TEXT_MAX),
+    // 用户自己发的原话：有就存着，Word 汇总优先显示它（和条目是同一件事的两份写法）。
+    raw: typeof raw.raw === 'string' ? raw.raw.trim().slice(0, WEEKEND_RAW_MAX) : '',
+    source: raw.source === 'weekday_idea' ? 'weekday_idea' : 'monday_review',
+    status: raw.status === 'draft' ? 'draft' : 'done',
+    createdAt: Number.isFinite(created) ? created : Date.now(),
+  }
+}
+
+function parseWeekendIdea(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const text = String(raw.text ?? '').trim()
+  if (text === '') return null
+  const created = Number(raw.createdAt)
+  return {
+    id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : `i-${created || 0}`,
+    type: normalizeWeekendType(raw.type),
+    text: text.slice(0, WEEKEND_TEXT_MAX),
+    raw: typeof raw.raw === 'string' ? raw.raw.trim().slice(0, WEEKEND_RAW_MAX) : '',
+    createdAt: Number.isFinite(created) ? created : Date.now(),
+  }
+}
+
+function loadWeekendStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(WEEKEND_FILE, 'utf8'))
+    if (raw === null || typeof raw !== 'object') return emptyWeekendStore()
+    const items = []
+    for (const item of Array.isArray(raw.items) ? raw.items : []) {
+      const parsed = parseWeekendItem(item)
+      if (parsed !== null) items.push(parsed)
+    }
+    const ideas = []
+    for (const idea of Array.isArray(raw.ideas) ? raw.ideas : []) {
+      const parsed = parseWeekendIdea(idea)
+      if (parsed !== null) ideas.push(parsed)
+    }
+    const summaries = {}
+    if (raw.summaries && typeof raw.summaries === 'object') {
+      for (const [key, value] of Object.entries(raw.summaries)) {
+        const text = String(value ?? '').trim()
+        if (text !== '' && /^\d{4}-\d{2}-\d{2}$/.test(key)) summaries[key] = text.slice(0, 500)
+      }
+    }
+    const summaryRaws = {}
+    if (raw.summaryRaws && typeof raw.summaryRaws === 'object') {
+      for (const [key, value] of Object.entries(raw.summaryRaws)) {
+        const text = String(value ?? '').trim()
+        if (text !== '' && /^\d{4}-\d{2}-\d{2}$/.test(key)) summaryRaws[key] = text.slice(0, WEEKEND_RAW_MAX)
+      }
+    }
+    // 周末原话：按周末归集的用户原文，{ weekendId: [{at, ts, text}] }
+    const raws = {}
+    if (raw.raws && typeof raw.raws === 'object') {
+      for (const [key, list] of Object.entries(raw.raws)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || !Array.isArray(list)) continue
+        const arr = []
+        for (const r of list) {
+          const text = String(r?.text ?? '').trim()
+          if (text === '') continue
+          arr.push({
+            at: typeof r?.at === 'string' ? r.at : '',
+            ts: Number(r?.ts) || 0,
+            text: text.slice(0, WEEKEND_RAW_MAX),
+          })
+        }
+        if (arr.length > 0) raws[key] = arr
+      }
+    }
+    return {
+      version: 1,
+      seq: Number(raw.seq) || 0,
+      items: items.slice(-WEEKEND_MAX),
+      ideas: ideas.slice(-WEEKEND_MAX),
+      summaries,
+      summaryRaws,
+      raws,
+    }
+  } catch {
+    return emptyWeekendStore()
+  }
+}
+
+function saveWeekendStore(weekendStore) {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+  const tmp = `${WEEKEND_FILE}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(weekendStore, null, 2), 'utf8')
+  fs.renameSync(tmp, WEEKEND_FILE)
+}
+
 /* ────────────────────────── 存储 ────────────────────────── */
 
 const HOME = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
@@ -150,6 +340,13 @@ const HOME = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
 const DATA_DIR = process.env.GONGWEI_DATA_DIR ?? path.join(HOME, 'dsh-gongwei')
 const STATE_FILE = path.join(DATA_DIR, 'state.json')
 const REPORT_DIR = path.join(DATA_DIR, 'reports')
+/**
+ * 「周末小变化」单独落一个文件，不进 state.json。
+ *
+ * 理由：它跟打卡是两条线——工作日数据按天累积、周末数据按周末归档；混在一个文件里
+ * 以后想导出、备份、手改某一类都要连坐。独立文件坏了也只丢这一块，打卡不受影响。
+ */
+const WEEKEND_FILE = path.join(DATA_DIR, 'weekend-changes.json')
 
 const DEFAULT_CONFIG = {
   reminderTime: '21:30',
@@ -168,6 +365,12 @@ const DEFAULT_CONFIG = {
    * 空字符串 = 不额外存副本。目录不存在会自动建。
    */
   reportCopyDir: '',
+  /**
+   * 学习记录与感想的 Word 汇总文件（绝对路径）。
+   * 空字符串 = 不生成。设了之后每记一条，后台调 tools/docx-export.py 往文件里
+   * 追加当天小节；只追加不重建，所以用户在 Word 里改过的措辞不会被覆盖。
+   */
+  docxFile: '',
   /**
    * 久坐提醒：工作日每隔多少分钟冒一次「起来活动」的泡。0 = 关。
    * 只在当天已打卡、且落在 stretchStart~stretchEnd 之间（跳过午休 12:00-13:30）才提醒；
@@ -311,9 +514,31 @@ function dayEntry(store, key) {
       checkinTs: typeof existing.checkinTs === 'number' ? existing.checkinTs : null,
       entries: Array.isArray(existing.entries) ? existing.entries : [],
       thoughts,
+      // 原话：用户通过对话框发来的原文，一个字不改。entries/thoughts 里的短条目是整理过的，
+      // 只有 raws 才是他自己的字，导出 Word 时优先用它。
+      raws: Array.isArray(existing.raws) ? existing.raws : [],
     }
   }
-  return { checkin: null, checkinTs: null, entries: [], thoughts: [] }
+  return { checkin: null, checkinTs: null, entries: [], thoughts: [], raws: [] }
+}
+
+/**
+ * 往当天塞一段原话。
+ *
+ * 为什么单独一个数组而不是挂在 entries 上：用户一条消息里常常既写记录又写感想、
+ * 还夹着好几件事，整理成 5 条短条目时是一对多的关系。原话必须整段留着，
+ * 拆开就不是他的话了。
+ *
+ * 同一段原文重复提交（今天补记一遍同样的话）只留一份。
+ */
+function pushRaw(entry, kind, rawText, now = new Date()) {
+  const clean = String(rawText ?? '').trim()
+  if (clean === '') return false
+  const raws = Array.isArray(entry.raws) ? entry.raws : []
+  if (raws.some((r) => String(r?.text ?? '') === clean)) return false
+  raws.push({ kind, at: hmOf(now), ts: now.getTime(), text: clean })
+  entry.raws = raws
+  return true
 }
 
 /* ────────────────────────── 打卡判定 ────────────────────────── */
@@ -456,46 +681,70 @@ function stripLeadTime(text) {
  *
  * 打分而不是「命中第一个」：真实记录里既有「明天要把表结构定下来」这种明确打算，
  * 也有「鱼皮那句『站在巨人的肩膀上』很对」这种引用别人的感想——后者拎出来问一句很怪。
- * 所以：有行动词加分，动作动词开头再加分，带引号（多半在引用别人的话）减分，纯感受词减分。
- * 平局取靠后的一段——最后一句通常是收尾的结论。
  *
+ * 三条实测出来的规则（2026-12-01 修正）：
+ * 1. 带引号的多半在复述别人的话，减分；
+ * 2. 提到家里的东西（家务 / 厨房 / 打扫 / 宝子…）的，**重罚**——周日在对象那边做的
+ *    事，周一坐在工位上根本没法「先动它」，问出来只会让人莫名其妙；
+ * 3. 纯感受（享受 / 成就感 / 体会到…）不算打算，减分；「开始」也不算打算词，
+ *    「开始享受做家务」正是这么被误判成待办的。
+ *
+ * 平局取靠后的一段——最后一句通常是收尾的结论。
  * 返回 { quote, score }；没有任何可用片段时返回 null。
  */
 function bestIntent(texts, max = 24) {
-  const actionWords = [
-    '打算',
-    '准备',
-    '计划',
-    '下一步',
-    '接下来',
-    '先把',
-    '要做',
-    '试试',
-    '开始',
-    '搞懂',
-    '弄明白',
-    '写完',
-    '看完',
-    '推进',
-    '要',
-  ]
+  // 「开始」曾经在这里，但它把「开始享受做家务」判成了打算，去掉。
+  const actionWords = ['打算', '准备', '计划', '下一步', '接下来', '先把', '要做', '试试', '搞懂', '弄明白', '写完', '看完', '推进', '要']
   const verbHeads = ['把', '做', '写', '学', '看', '改', '跑', '整理', '搭', '试', '弄', '搞', '补', '定', '想']
   const moodWords = ['觉得', '感觉', '可能', '大概', '似乎', '好像']
+  // 只在生活场景成立、工位上做不了的词：命中就基本作废
+  const placeWords = [
+    '家务',
+    '做饭',
+    '厨房',
+    '打扫',
+    '卫生',
+    '洗衣',
+    '收拾',
+    '买菜',
+    '超市',
+    '快递',
+    '家里',
+    '回家',
+    '宿舍',
+    '宝子',
+    '对象',
+    '爸妈',
+    '逛街',
+    '洗澡',
+    '拖地',
+    '睡觉',
+  ]
+  // 纯感受，不是可执行的动作
+  const feelingWords = ['享受', '感受', '体会到', '意识到', '发现自己', '成就感', '放空', '很开心', '很伤心']
+  // 工位上的正事：同样是「要…」，提到这些更适合被当作今天能做的事
+  const workWords = ['学习', '论文', '代码', 'PPT', '报告', '项目', '课程', '视频', '实验', '算法', '模型', '简历', '文档']
 
   let best = null
   for (const text of texts) {
     const flat = flatText(text)
     if (flat === '') continue
     for (const sentence of flat.split(/[。！？；\n]/)) {
+      // 引号按「整句」判定：句子里出现引号，说明这句在复述别人的话，
+      // 那么它被逗号切开之后的每一小段都不该被当成「你的打算」。
+      const quotedSentence = /[\u300c\u300d\u201c\u201d"']/.test(sentence)
       for (const piece of sentence.split(/[，：:—]/)) {
         const clean = piece.trim()
         if (clean.length < 6) continue
         let score = 0
         if (actionWords.some((w) => clean.includes(w))) score += 3
         if (verbHeads.some((w) => clean.startsWith(w))) score += 2
-        // 带引号/弯引号：多半是在复述别人的话，拎出来问会显得莫名其妙
-        if (/[\u300c\u300d\u201c\u201d"']/.test(clean)) score -= 4
+        if (quotedSentence) score -= 4
         if (moodWords.some((w) => clean.includes(w))) score -= 1
+        if (feelingWords.some((w) => clean.includes(w))) score -= 3
+        // 生活场景的事搬到工位上没法做，直接判死
+        if (placeWords.some((w) => clean.includes(w))) score -= 8
+        if (workWords.some((w) => clean.includes(w))) score += 1
         // 同样像打算时，长一点的更具体、更适合被引用（「要把表结构先定下来」胜过「要开发的东西很多」）
         score += Math.min(2, Math.floor(clean.length / 12))
         if (score < 0) score = 0
@@ -662,7 +911,52 @@ function plansDoneInWeek(store, days) {
   return (Array.isArray(store.plans) ? store.plans : []).filter((p) => p.done && p.doneDay && keys.has(p.doneDay))
 }
 
-function weekMarkdown(store, today) {
+/**
+ * 周报里的「周末小变化」一栏：只取本周一之前那个周末。
+ *
+ * 为什么是「上周的周末」：周报在周五出，本周的周末还没到；上一份周报之后、
+ * 这一份之前，唯一已经过去的周末就是它。数据为空就整栏不出现，不写空话。
+ */
+function weekendReportLines(weekendStore, weekStart, heading) {
+  if (weekendStore === null || weekendStore === undefined) return []
+  const id = weekendBeforeWeek(weekStart)
+  const items = (Array.isArray(weekendStore.items) ? weekendStore.items : [])
+    .filter((item) => item.weekendId === id)
+    .sort((a, b) => a.createdAt - b.createdAt)
+  if (items.length === 0) return []
+  const lines = [heading, '', `（${weekendLabel(id)}）`, '']
+  for (const item of items) lines.push(`- ${item.type}：${item.text}`)
+  const summary = weekendStore.summaries?.[id]
+  if (summary) {
+    lines.push('')
+    lines.push(`总评：${summary}`)
+  }
+  lines.push('')
+  return lines
+}
+
+/**
+ * 周报末尾的「周末灵感（草稿箱）」：工作日随手存下的、准备周末做的事。
+ *
+ * 放进周报，是因为这条线真正用上它的时刻在周末——周五看到，周末才想得起来；
+ * 只存在插件里、不推出去，等于没有。空草稿箱整栏不出现。
+ */
+function weekendIdeaLines(weekendStore, heading) {
+  if (weekendStore === null || weekendStore === undefined) return []
+  const ideas = (Array.isArray(weekendStore.ideas) ? weekendStore.ideas : [])
+    .slice()
+    .sort((a, b) => a.createdAt - b.createdAt)
+  if (ideas.length === 0) return []
+  const lines = [heading, '', '这些是工作日随手存下的，到周末翻出来看看：', '']
+  for (const idea of ideas) {
+    const day = idea.createdAt ? dateKeyOf(new Date(idea.createdAt)) : ''
+    lines.push(`- ${idea.type}：${idea.text}${day ? `（${day} 记的）` : ''}`)
+  }
+  lines.push('')
+  return lines
+}
+
+function weekMarkdown(store, today, weekendStore = null) {
   const stats = weekStats(store, today)
   const lines = []
   lines.push(`# 本周工位周报（${stats.startKey} 起）`)
@@ -709,6 +1003,11 @@ function weekMarkdown(store, today) {
       lines.push('')
     }
   }
+  const weekendSection = weekendReportLines(weekendStore, stats.start, '## 周末小变化（上周）')
+  for (const line of weekendSection) lines.push(line)
+  // 草稿箱里的周末灵感也进周报：周五推微信时一起带上，周末才想得起来要做
+  const ideaSection = weekendIdeaLines(weekendStore, '## 周末灵感（草稿箱）')
+  for (const line of ideaSection) lines.push(line)
   return lines.join('\n')
 }
 
@@ -719,7 +1018,7 @@ function weekMarkdown(store, today) {
  * 有人称、有转折的叙述，并把当周学到的、想到的原样织进去——生成的是可直接发出去的
  * 草稿，不是最终稿；模型拿到后可以按自己的语气再改。
  */
-function weekArticle(store, today) {
+function weekArticle(store, today, weekendStore = null) {
   const stats = weekStats(store, today)
   const lines = []
   const attendedDays = stats.days.filter((d) => !d.weekend && !d.future && d.minutes !== null)
@@ -779,6 +1078,31 @@ function weekArticle(store, today) {
       '下笔这件事，下周补上。')
     lines.push('')
   }
+
+  // 周末那一栏只有真记了东西才出现；这是「生活本身」的部分，不塞进学习记录的统计里
+  const weekendId = weekendBeforeWeek(stats.start)
+  const weekendItems = weekendStore === null || weekendStore === undefined
+    ? []
+    : (Array.isArray(weekendStore.items) ? weekendStore.items : [])
+      .filter((item) => item.weekendId === weekendId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  if (weekendItems.length > 0) {
+    lines.push('## 周末的小变化')
+    lines.push('')
+    lines.push(`工位之外的那个周末（${weekendLabel(weekendId)}），也留了 ${weekendItems.length} 笔：`)
+    lines.push('')
+    for (const item of weekendItems) lines.push(`- ${item.type}：${item.text}`)
+    lines.push('')
+    const summary = weekendStore.summaries?.[weekendId]
+    if (summary) {
+      lines.push(`> ${summary}`)
+      lines.push('')
+    }
+  }
+
+  // 草稿箱里的周末灵感：周五看到，周末才想得起来
+  const ideaSection = weekendIdeaLines(weekendStore, '## 周末灵感')
+  for (const line of ideaSection) lines.push(line)
 
   // 「想学的」不在这里单列：划掉时已经写进当天 entries 了，成文版再列一遍就是重复
   // 收尾：不写空话，给一句可执行的
@@ -877,6 +1201,8 @@ function bubbleDuration(text) {
 export function apply(ctx) {
   const logger = ctx.logger
   const store = loadStore()
+  /** 周末小变化的数据是独立一份，跟打卡互不影响。 */
+  let weekend = loadWeekendStore()
   let base = null
   let petId = store.config.petId || ''
   let disposed = false
@@ -1362,6 +1688,17 @@ export function apply(ctx) {
     } else if (store.plans.length > 0) {
       lines.push(`- 想学的池子：空的（已划掉 ${store.plans.length} 条）。`)
     }
+    // 最近一个周末的变化：只带最近 3 条 + 总评，完整时间线留给 weekend_list
+    const weekendIds = sortedWeekendIds()
+    if (weekendIds.length > 0) {
+      const latest = weekendIds[0]
+      const items = weekendItemsOf(latest)
+      lines.push(`- 最近一个周末的小变化（${weekendLabel(latest)}）：${items.length} 条`)
+      for (const item of items.slice(-3)) lines.push(`  - ${item.type}：${item.text}`)
+      const summary = weekend.summaries[latest]
+      if (summary) lines.push(`  - 总评：${summary}`)
+      if (weekend.ideas.length > 0) lines.push(`- 周末灵感草稿箱还有 ${weekend.ideas.length} 条没并进去。`)
+    }
     return lines
   }
 
@@ -1736,10 +2073,12 @@ export function apply(ctx) {
     // 昨天最近的 2 条感想 + 2 条记录一起评，命中率比只看最后一条高得多
     const texts = [...prev.thoughts.slice(-2), ...prev.entries.slice(-2)].map((item) => item.text)
     const intent = bestIntent(texts)
-    if (intent) {
-      // 挑到明确打算就催一句；只是想法就顺着问，不硬说成「你昨天说要做」
+    // 阈值卡在 3：低于这个分数说明只是随手写的一句感受，不是今天能动手的事。
+    // 宁可退回池子，也不要问一句「今天要不要先动它」却根本做不了（家务那种）。
+    if (intent && intent.score >= 3) {
+      // 分数高＝明确打算，可以直接催；分数一般就顺着问一句，不硬说成「你说要做」
       const frames =
-        intent.score >= 2
+        intent.score >= 5
           ? [
               `昨天你写「${intent.quote}」，今天接着来？`,
               `昨天你提到「${intent.quote}」，今天要不要先动它？`,
@@ -1766,12 +2105,90 @@ export function apply(ctx) {
     return ''
   }
 
-  function doLog(text, now = new Date()) {
+  /* ── 学习记录 / 感想 汇总到 Word ── */
+
+  const DOCX_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'docx-export.py')
+
+  /**
+   * 调 python-docx 把记录往 Word 里同步。
+   *
+   * append：只追加不重建——已经写进 Word 的段落一律不动，所以用户在 Word 里
+   * 改过的措辞不会被下次同步覆盖；同一天新记的条目插到当天小节末尾。
+   * rebuild：按数据整份重排（首次建档、或者想推倒重来时用）。
+   */
+  function runDocxExport(mode = 'append') {
+    return new Promise((resolve) => {
+      const out = String(store.config.docxFile ?? '').trim()
+      if (out === '') {
+        resolve({ ok: false, skipped: true, text: '还没设置 Word 汇总文件：先用 /gongwei 配置 或者 gongwei action=config docx_file=... 设一个路径。' })
+        return
+      }
+      const args = [DOCX_SCRIPT, '--data-dir', DATA_DIR, '--out', out, '--year', String(new Date().getFullYear()), '--mode', mode]
+      let child
+      try {
+        child = spawn(process.env.GONGWEI_PYTHON || 'python', args, { windowsHide: true, stdio: 'ignore' })
+      } catch (err) {
+        logger.warn(`[dsh-gongwei] Word 导出启动失败：${err?.message ?? err}`)
+        resolve({ ok: false, error: String(err?.message ?? err) })
+        return
+      }
+      const timer = setTimeout(() => {
+        try { child.kill() } catch {}
+      }, 20000)
+      child.on('error', (err) => {
+        clearTimeout(timer)
+        logger.warn(`[dsh-gongwei] Word 导出失败：${err?.message ?? err}`)
+        resolve({ ok: false, error: String(err?.message ?? err) })
+      })
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        if (code !== 0) logger.warn(`[dsh-gongwei] Word 导出退出码 ${code}`)
+        resolve({ ok: code === 0, code })
+      })
+    })
+  }
+
+  let docxTimer = null
+  let docxBusy = false
+  /**
+   * 所有导出串成一条队列：插件自身的防抖同步和手动 docx_sync 不会同时写同一个
+   * docx（两个 python 进程并发写会把文件写坏）。
+   */
+  let docxQueue = Promise.resolve()
+  function enqueueDocxExport(mode) {
+    docxQueue = docxQueue.then(
+      () => runDocxExport(mode),
+      () => runDocxExport(mode),
+    )
+    return docxQueue
+  }
+  /** 记录完隔一会儿再同步，几条连着记只写一次文件，也避开和 Word 打开时的争抢。 */
+  function scheduleDocxExport() {
+    if (String(store.config.docxFile ?? '').trim() === '') return
+    if (docxTimer !== null) clearTimeout(docxTimer)
+    docxTimer = setTimeout(async () => {
+      docxTimer = null
+      if (docxBusy) {
+        scheduleDocxExport()
+        return
+      }
+      docxBusy = true
+      try {
+        await enqueueDocxExport('append')
+      } finally {
+        docxBusy = false
+      }
+    }, 1500)
+    if (typeof docxTimer?.unref === 'function') docxTimer.unref()
+  }
+
+  function doLog(text, now = new Date(), rawText = '') {
     const key = dateKeyOf(now)
     const entry = dayEntry(store, key)
     const clean = String(text ?? '').trim()
-    if (clean === '') return { ok: false, text: '要记的内容是空的。' }
-    entry.entries.push({ at: hmOf(now), ts: now.getTime(), text: clean })
+    const keepRaw = pushRaw(entry, 'log', rawText, now)
+    if (clean === '' && !keepRaw) return { ok: false, text: '要记的内容是空的。' }
+    if (clean !== '') entry.entries.push({ at: hmOf(now), ts: now.getTime(), text: clean })
     if (entry.checkin === null) {
       // 记录顺手补打卡：既然人已经在记了，说明今天到工位了
       entry.checkin = hmOf(now)
@@ -1779,10 +2196,11 @@ export function apply(ctx) {
     }
     store.days[key] = entry
     saveStore(store)
+    scheduleDocxExport()
     // 顺手在后台把摘要算出来：点菜单时就能直接命中缓存，不用当场等模型。
     // 这是「提前花几秒」换「点下去立刻有内容」，失败也只是下次点击退回启发式。
-    warmInBackground('entry', entry.entries)
-    return { ok: true, text: `记下了（今天第 ${entry.entries.length} 条）：${clean}` }
+    if (entry.entries.length > 0) warmInBackground('entry', entry.entries)
+    return { ok: true, text: `记下了（今天第 ${entry.entries.length} 条）：${clean || '（原话已存）'}` }
   }
 
   /**
@@ -1792,16 +2210,18 @@ export function apply(ctx) {
    * 两种东西混在一个数组里，周报就既不像复盘也不像随笔；分开以后，学习记录能进统计，
    * 感想能原样贴进公众号而不显得突兀。
    */
-  function doThink(text, now = new Date()) {
+  function doThink(text, now = new Date(), rawText = '') {
     const key = dateKeyOf(now)
     const entry = dayEntry(store, key)
     const clean = String(text ?? '').trim()
-    if (clean === '') return { ok: false, text: '要记的感想是空的。' }
-    entry.thoughts.push({ at: hmOf(now), ts: now.getTime(), text: clean })
+    const keepRaw = pushRaw(entry, 'think', rawText, now)
+    if (clean === '' && !keepRaw) return { ok: false, text: '要记的感想是空的。' }
+    if (clean !== '') entry.thoughts.push({ at: hmOf(now), ts: now.getTime(), text: clean })
     store.days[key] = entry
     saveStore(store)
-    warmInBackground('thought', entry.thoughts)
-    return { ok: true, text: `感想收下了（今天第 ${entry.thoughts.length} 条）：${clean}` }
+    scheduleDocxExport()
+    if (entry.thoughts.length > 0) warmInBackground('thought', entry.thoughts)
+    return { ok: true, text: `感想收下了（今天第 ${entry.thoughts.length} 条）：${clean || '（原话已存）'}` }
   }
 
   /* ── 想学的池子 ── */
@@ -2077,6 +2497,250 @@ export function apply(ctx) {
     }
   }
 
+  /* ── 周末小变化 ── */
+
+  /** 生成本地唯一 id；seq 落盘，重启也不撞。 */
+  function nextWeekendId(prefix) {
+    weekend.seq = (Number(weekend.seq) || 0) + 1
+    return `${prefix}${weekend.seq}`
+  }
+
+  function weekendItemsOf(weekendId) {
+    return weekend.items
+      .filter((item) => item.weekendId === weekendId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  /**
+   * 周末原话：用户自己写的一整段（常常一条消息讲完整个周末的家务/作息/关系），
+   * 跟 items 里一条条提炼的短条目是一对多，所以单独按周末归集。
+   * 同一段话重复提交只留一份。
+   */
+  function pushWeekendRaw(weekendId, rawText, now = new Date()) {
+    const text = String(rawText ?? '').trim()
+    if (text === '') return false
+    weekend.raws = weekend.raws ?? {}
+    const list = weekend.raws[weekendId] ?? []
+    if (list.some((r) => r.text === text)) return false
+    list.push({ at: hmOf(now), ts: now.getTime(), text: text.slice(0, WEEKEND_RAW_MAX) })
+    weekend.raws[weekendId] = list
+    return true
+  }
+
+  /** 有记录的周末，新的在前。 */
+  function sortedWeekendIds() {
+    return [...new Set(weekend.items.map((item) => item.weekendId).filter(Boolean))]
+      .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+  }
+
+  /** 编号用的平铺序列：新周末在前、同一周末内按记录顺序。 */
+  function weekendFlatList() {
+    const flat = []
+    for (const id of sortedWeekendIds()) for (const item of weekendItemsOf(id)) flat.push(item)
+    return flat
+  }
+
+  function addWeekendItem(text, type, weekendRaw = null, source = 'monday_review', now = new Date(), rawText = '') {
+    const clean = String(text ?? '').trim().replace(/\s+/g, ' ')
+    const rawClean = String(rawText ?? '').trim().slice(0, WEEKEND_RAW_MAX)
+    if (clean === '' && rawClean === '') return { ok: false, text: '要记的变化是空的。' }
+    if (weekend.items.length >= WEEKEND_MAX) return { ok: false, text: '周末记录太多了，先删几条再记。' }
+    const id = parseWeekendDate(weekendRaw) ?? weekendIdOf(now)
+    const dupRaw = rawClean !== '' && (weekend.raws?.[id] ?? []).some((r) => r.text === rawClean)
+    if (clean === '' && dupRaw) return { ok: false, text: '这条原话这个周末已经记过了。' }
+    if (rawClean !== '') pushWeekendRaw(id, rawClean, now)
+    weekend.items.push({
+      id: nextWeekendId('w'),
+      weekendId: id,
+      date: dateKeyOf(now),
+      type: normalizeWeekendType(type),
+      text: clean.slice(0, WEEKEND_TEXT_MAX),
+      raw: rawClean,
+      source,
+      status: 'done',
+      createdAt: now.getTime(),
+    })
+    saveWeekendStore(weekend)
+    scheduleDocxExport()
+    const count = weekendItemsOf(id).length
+    return { ok: true, text: `记下了（${weekendLabel(id)} 第 ${count} 条）：${clean || '（原话已存）'}` }
+  }
+
+  /** 工作日想到的周末相关的事：先进草稿箱，不急着归到某个周末。 */
+  function addWeekendIdea(text, type, now = new Date(), rawText = '') {
+    const clean = String(text ?? '').trim().replace(/\s+/g, ' ')
+    const rawClean = String(rawText ?? '').trim().slice(0, WEEKEND_RAW_MAX)
+    if (clean === '' && rawClean === '') return { ok: false, text: '要记的灵感是空的。' }
+    if (weekend.ideas.length >= WEEKEND_MAX) return { ok: false, text: '草稿箱满了，先并进周末或删几条。' }
+    weekend.ideas.push({
+      id: nextWeekendId('i'),
+      type: normalizeWeekendType(type),
+      text: clean.slice(0, WEEKEND_TEXT_MAX),
+      raw: rawClean,
+      createdAt: now.getTime(),
+    })
+    saveWeekendStore(weekend)
+    scheduleDocxExport()
+    return { ok: true, text: `灵感先收进草稿箱了（共 ${weekend.ideas.length} 条），周一复盘时说一句「把周末灵感并进去」就并进上个周末。` }
+  }
+
+  function setWeekendSummary(text, weekendRaw = null, now = new Date(), rawText = '') {
+    const clean = String(text ?? '').trim()
+    const rawClean = String(rawText ?? '').trim().slice(0, WEEKEND_RAW_MAX)
+    if (clean === '' && rawClean === '') return { ok: false, text: '总评是空的。' }
+    const id = parseWeekendDate(weekendRaw) ?? weekendIdOf(now)
+    weekend.summaries[id] = (clean || rawClean).slice(0, 500)
+    if (rawClean !== '') {
+      // 总评也留原话：Word 里显示用户自己的话，摘要只给界面和工具回执用。
+      weekend.summaryRaws = weekend.summaryRaws ?? {}
+      weekend.summaryRaws[id] = rawClean
+    }
+    saveWeekendStore(weekend)
+    scheduleDocxExport()
+    return { ok: true, text: `总评记在 ${weekendLabel(id)} 这张卡上了。` }
+  }
+
+  /** 把草稿箱原样并进最近一个周末；source 标成 weekday_idea，回看时知道它当初是工作日记的。 */
+  function pullWeekendIdeas(now = new Date()) {
+    if (weekend.ideas.length === 0) return { ok: false, text: '草稿箱是空的，没有要并的灵感。' }
+    const id = weekendIdOf(now)
+    for (const idea of weekend.ideas) {
+      if (idea.raw) pushWeekendRaw(id, idea.raw, new Date(idea.createdAt))
+      weekend.items.push({
+        id: nextWeekendId('w'),
+        weekendId: id,
+        date: dateKeyOf(new Date(idea.createdAt)),
+        type: idea.type,
+        text: idea.text,
+        raw: idea.raw ?? '',
+        source: 'weekday_idea',
+        status: 'done',
+        createdAt: now.getTime(),
+      })
+    }
+    const n = weekend.ideas.length
+    weekend.ideas = []
+    saveWeekendStore(weekend)
+    scheduleDocxExport()
+    return { ok: true, text: `把 ${n} 条灵感并进了 ${weekendLabel(id)}。` }
+  }
+
+  /** ref：id 精确 → 序号 → 正文关键词；返回命中的条目或灵感。 */
+  function findWeekendRef(ref) {
+    const s = String(ref ?? '').trim()
+    if (s === '') return { item: null, idea: null }
+    const exactItem = weekend.items.find((item) => item.id === s)
+    if (exactItem) return { item: exactItem, idea: null }
+    const exactIdea = weekend.ideas.find((idea) => idea.id === s)
+    if (exactIdea) return { item: null, idea: exactIdea }
+    if (/^\d+$/.test(s)) {
+      const item = weekendFlatList()[Number(s) - 1]
+      if (item) return { item, idea: null }
+    }
+    const item = weekend.items.find((x) => x.text.includes(s))
+    if (item) return { item, idea: null }
+    return { item: null, idea: weekend.ideas.find((x) => x.text.includes(s)) ?? null }
+  }
+
+  function dropWeekendRef(ref) {
+    const s = String(ref ?? '').trim()
+    if (s === '') return { ok: false, text: '要删哪一条？给个序号或关键词。' }
+    const found = findWeekendRef(s)
+    if (found.item === null && found.idea === null) return { ok: false, text: `没找到「${s}」这条。` }
+    if (found.item) {
+      weekend.items = weekend.items.filter((item) => item.id !== found.item.id)
+      saveWeekendStore(weekend)
+      return { ok: true, text: `删掉了：${found.item.text}` }
+    }
+    weekend.ideas = weekend.ideas.filter((idea) => idea.id !== found.idea.id)
+    saveWeekendStore(weekend)
+    return { ok: true, text: `删掉了灵感：${found.idea.text}` }
+  }
+
+  function weekendListText() {
+    const ids = sortedWeekendIds()
+    if (ids.length === 0 && weekend.ideas.length === 0) {
+      return '周末小变化还是空的。下周一回到工位说一句「记录周末小变化：这周末我……」就行；工作日有灵感也可以说「记个周末灵感」先存着。'
+    }
+    const flat = weekendFlatList()
+    const lines = [`周末小变化：${ids.length} 个周末，共 ${flat.length} 条。`]
+    let index = 0
+    for (const id of ids.slice(0, 8)) {
+      const items = weekendItemsOf(id)
+      const summary = weekend.summaries[id] ?? ''
+      lines.push('')
+      lines.push(`【${weekendLabel(id)}】${items.length} 条${summary === '' ? '' : ` · 总评：${summary}`}`)
+      for (const item of items) {
+        index += 1
+        const mark = item.source === 'weekday_idea' ? '（工作日灵感）' : ''
+        lines.push(`  ${index}. ${item.type}：${item.text}${mark}`)
+      }
+    }
+    if (ids.length > 8) lines.push(`\n……还有 ${ids.length - 8} 个更早的周末没列出来。`)
+    if (weekend.ideas.length > 0) {
+      lines.push('')
+      lines.push(`待并入的灵感（${weekend.ideas.length} 条）：`)
+      for (const idea of weekend.ideas) lines.push(`  · ${idea.type}：${idea.text}`)
+    }
+    return lines.join('\n')
+  }
+
+  function weekendTrendText(now = new Date()) {
+    const ids = sortedWeekendIds()
+    if (ids.length === 0) return '还没有周末小变化的记录，趋势无从谈起。先记一个周末，下周再来看。'
+    const counts = new Map(WEEKEND_TYPES.map((type) => [type, 0]))
+    for (const item of weekend.items) counts.set(item.type, (counts.get(item.type) ?? 0) + 1)
+    const ranked = [...counts.entries()].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])
+    const lines = [`周末小变化：已记录 ${ids.length} 个周末，共 ${weekend.items.length} 条。`]
+    lines.push(`分类：${ranked.map(([type, n]) => `${type} ${n} 条`).join('、')}。`)
+    // 最近 6 个周末有几个留了记录
+    let recentWithData = 0
+    for (let i = 0; i < 6; i += 1) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i * 7)
+      if (weekendItemsOf(weekendIdOf(d)).length > 0) recentWithData += 1
+    }
+    lines.push(`最近 6 个周末里有 ${recentWithData} 个留了记录。`)
+    // 从当前周末往回数，连续有记录的周末
+    let run = 0
+    for (let i = 0; i < 52; i += 1) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i * 7)
+      if (weekendItemsOf(weekendIdOf(d)).length === 0) break
+      run += 1
+    }
+    if (run > 1) lines.push(`连续 ${run} 个周末有记录。`)
+    if (ranked.length > 0) lines.push(`最多的一类是「${ranked[0][0]}」。`)
+    return lines.join('\n')
+  }
+
+  function publicWeekendItem(item) {
+    return {
+      id: item.id,
+      weekendId: item.weekendId,
+      date: item.date,
+      type: item.type,
+      text: item.text,
+      raw: item.raw ?? '',
+      source: item.source,
+      status: item.status,
+      createdAt: item.createdAt,
+    }
+  }
+
+  function weekendApiState() {
+    const ids = sortedWeekendIds()
+    return {
+      ok: true,
+      weekends: ids.map((id) => ({
+        weekendId: id,
+        label: weekendLabel(id),
+        summary: weekend.summaries[id] ?? '',
+        items: weekendItemsOf(id).map(publicWeekendItem),
+      })),
+      ideas: weekend.ideas.map((idea) => ({ id: idea.id, type: idea.type, text: idea.text, createdAt: idea.createdAt })),
+      stats: { weekends: ids.length, items: weekend.items.length, ideas: weekend.ideas.length },
+    }
+  }
+
   function doStatus(now = new Date()) {
     const key = dateKeyOf(now)
     const entry = dayEntry(store, key)
@@ -2107,7 +2771,7 @@ export function apply(ctx) {
 
   /** style=stat 出统计表（自己复盘用）；style=article 出成文版（公众号用）。 */
   function doReport(now = new Date(), style = 'stat') {
-    const markdown = style === 'article' ? weekArticle(store, now) : weekMarkdown(store, now)
+    const markdown = style === 'article' ? weekArticle(store, now, weekend) : weekMarkdown(store, now, weekend)
     fs.mkdirSync(REPORT_DIR, { recursive: true })
     const suffix = style === 'article' ? '-article' : ''
     const name = `week-${dateKeyOf(weekStartOf(now))}${suffix}.md`
@@ -2165,6 +2829,11 @@ export function apply(ctx) {
       const dir = String(patch.reportCopyDir ?? '').trim()
       store.config.reportCopyDir = dir
       applied.push(dir === '' ? '周报副本：不额外存' : `周报副本目录 ${dir}`)
+    }
+    if (patch.docxFile !== undefined) {
+      const file = String(patch.docxFile ?? '').trim()
+      store.config.docxFile = file
+      applied.push(file === '' ? 'Word 汇总：关' : `Word 汇总文件 ${file}`)
     }
     if (patch.stretchEvery !== undefined) {
       const n = Number(patch.stretchEvery)
@@ -2557,11 +3226,84 @@ export function apply(ctx) {
       if (method !== 'GET' && method !== 'POST') return json(res, 405, { ok: false, error: '不支持的方法。' })
       try {
         const now = new Date()
-        const stat = method === 'POST' ? doReport(now, 'stat').markdown : weekMarkdown(store, now)
-        const article = method === 'POST' ? doReport(now, 'article').markdown : weekArticle(store, now)
+        const stat = method === 'POST' ? doReport(now, 'stat').markdown : weekMarkdown(store, now, weekend)
+        const article = method === 'POST' ? doReport(now, 'article').markdown : weekArticle(store, now, weekend)
         json(res, 200, { ok: true, week: dateKeyOf(weekStartOf(now)), stat, article, saved: method === 'POST' })
       } catch (error) {
         json(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    } })
+  })
+
+  /* ── 周末小变化 API：面板的第三个页签 ── */
+
+  /**
+   * 周末这条线的增删改查。跟池子 API 一样走 trust fence；
+   * 动作只有 item / idea / summary / pull，跟工具那套函数共用，避免面板和对话两套逻辑。
+   */
+  const WEEKEND_API_PREFIX = '/dsh-gongwei/api/weekend'
+
+  whenService(['webServer'], 'gongwei: weekend api', (web) => {
+    if (typeof web.register !== 'function') return () => {}
+    return web.register({ kind: 'prefix', path: WEEKEND_API_PREFIX, handler: async (req, res) => {
+      if (rejected(req, res)) return
+      const url = new URL(req.url ?? WEEKEND_API_PREFIX, 'http://127.0.0.1')
+      const tail = url.pathname.slice(WEEKEND_API_PREFIX.length).replace(/^\//, '')
+      const id = tail === '' ? '' : decodeURIComponent(tail)
+      const method = String(req.method ?? 'GET').toUpperCase()
+      try {
+        if (method === 'GET' && id === '') {
+          json(res, 200, weekendApiState())
+          return
+        }
+        if (method === 'POST' && id === '') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const op = String(body.op ?? 'item')
+          let result
+          if (op === 'idea') result = addWeekendIdea(body.text, body.type)
+          else if (op === 'summary') result = setWeekendSummary(body.text, body.weekend ?? null)
+          else if (op === 'pull') result = pullWeekendIdeas()
+          else result = addWeekendItem(body.text, body.type, body.weekend ?? null, 'monday_review')
+          if (!result.ok) {
+            json(res, 200, { ok: false, error: result.text })
+            return
+          }
+          json(res, 200, weekendApiState())
+          return
+        }
+        if (id !== '' && (method === 'PATCH' || method === 'PUT')) {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const found = findWeekendRef(id)
+          const target = found.item ?? found.idea
+          if (target === null) {
+            json(res, 200, { ok: false, error: '找不到这一条。' })
+            return
+          }
+          if (typeof body.text === 'string') {
+            const clean = String(body.text).trim()
+            if (clean === '') {
+              json(res, 200, { ok: false, error: '内容不能为空。' })
+              return
+            }
+            target.text = clean.slice(0, WEEKEND_TEXT_MAX)
+          }
+          if (typeof body.type === 'string') target.type = normalizeWeekendType(body.type)
+          saveWeekendStore(weekend)
+          json(res, 200, weekendApiState())
+          return
+        }
+        if (id !== '' && method === 'DELETE') {
+          const result = dropWeekendRef(id)
+          if (!result.ok) {
+            json(res, 200, { ok: false, error: result.text })
+            return
+          }
+          json(res, 200, weekendApiState())
+          return
+        }
+        json(res, 405, { ok: false, error: '不支持的方法。' })
+      } catch (error) {
+        json(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
     } })
   })
@@ -3101,7 +3843,15 @@ export function apply(ctx) {
             'action=plan_drop 彻底删掉一条，ref 同上；' +
             'action=plan_note 给一条加备注，text 是备注内容。' +
             'action=profile 维护用户的稳定画像（长期记住、每轮生效）：action=profile + profile_action=set_name + text=名字 记住用户给助手起的名字；profile_action=add + text=要记的话 追加一条画像；profile_action=remove + text=关键词 删一条；profile_action=list 查看。' +
-            '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
+            'action=weekend_log 记一条「周末小变化」（周一复盘用，也可补记）：text 是这次周末生活里的变化（家务/作息/关系/心态这类事实），可选 type 指定分类，可选 weekend 指定哪个周末的日期（默认上一个周末），可选 raw_text 传用户原话（Word 汇总优先显示原话）；' +
+            'action=weekend_idea 工作日想到跟周末有关的事先存草稿箱，text 是内容，可选 type，可选 raw_text；' +
+            'action=weekend_summary 给某个周末补一句总评，text 是总评，可选 weekend，可选 raw_text；' +
+            'action=weekend_pull 把草稿箱里的周末灵感并进最近一个周末；' +
+            'action=weekend_list 看周末小变化时间线（按周末倒序）；' +
+            'action=weekend_trend 看趋势：记录了几个周末、哪一类最多、最近连续几个周末有记录；' +
+            'action=weekend_drop 删掉一条周末记录或一条灵感，ref 是序号或关键词。' +
+            'action=docx_sync 把学习记录、感想、周末小变化同步到 Word 汇总文件（先要用 config 的 docx_file 设好路径）：docx_mode=append 只追加（默认，保留你在 Word 里手改过的措辞），docx_mode=rebuild 整份重建（会覆盖手改，慎用）。' +
+            '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」「周末小变化」「这周末我…」「记个周末灵感」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
           parameters: {
             type: 'object',
             properties: {
@@ -3124,10 +3874,23 @@ export function apply(ctx) {
                   'plan_drop',
                   'plan_note',
                   'plan_import',
+                  'weekend_log',
+                  'weekend_idea',
+                  'weekend_summary',
+                  'weekend_pull',
+                  'weekend_list',
+                  'weekend_trend',
+                  'weekend_drop',
+                  'docx_sync',
                 ],
                 description: '要执行的动作。',
               },
-              text: { type: 'string', description: 'action=log / think / plan_add / plan_note 时的内容；action=profile 时是要记的画像内容或助手名字。' },
+              text: { type: 'string', description: 'action=log / think / plan_add / plan_note / weekend_log / weekend_idea / weekend_summary 时的内容；action=profile 时是要记的画像内容或助手名字。log/think 时这里是整理过的短条目（你自己提炼的几条事实/判断）。' },
+              raw_text: {
+                type: 'string',
+                description:
+                  'action=log / think / weekend_log / weekend_idea / weekend_summary：用户这条消息里的原话，一字不改地整段贴进来（保留他的语气、口头语、分段）。Word 汇总优先显示这段原话，而不是 text 里提炼的条目。用户消息里既有记录又有感想时，两个 action 各传同一段原文也行；只传本片段落的原文更好。',
+              },
               profile_action: {
                 type: 'string',
                 enum: ['set_name', 'add', 'remove', 'list'],
@@ -3137,9 +3900,17 @@ export function apply(ctx) {
                 type: 'string',
                 description: 'action=plan_add：可选的截止时间，「2026-11-20 10:20」（本地时区）或毫秒时间戳；不填就是池子里无期限的一条。',
               },
+              type: {
+                type: 'string',
+                description: 'action=weekend_log / weekend_idea：可选分类，固定五类 家务／作息／关系／心态／其他，不填或认不出就归「其他」。',
+              },
+              weekend: {
+                type: 'string',
+                description: 'action=weekend_log / weekend_summary：可选，指明记到哪个周末，写那个周末里任意一天（如 "2026-11-29"）；不填默认上一个周末。',
+              },
               ref: {
                 type: 'string',
-                description: 'action=plan_done / plan_undo / plan_drop / plan_note 时指哪一条：序号（1 起，取自 plan_list）或正文关键词。',
+                description: 'action=plan_done / plan_undo / plan_drop / plan_note / weekend_drop 时指哪一条：序号（1 起，取自列表输出）或正文关键词。',
               },
               style: {
                 type: 'string',
@@ -3157,6 +3928,15 @@ export function apply(ctx) {
               report_copy_dir: {
                 type: 'string',
                 description: 'action=config：周报副本目录（绝对路径，如 D:\\周报备份）。设了就每份周报额外往这里存一份，空字符串取消。',
+              },
+              docx_file: {
+                type: 'string',
+                description: 'action=config：学习记录与感想的 Word 汇总文件（绝对路径，如 E:\\记录\\学习记录与感想-2026.docx）。设了之后每记一条都会在后台追加进这个文件；空字符串关闭。',
+              },
+              docx_mode: {
+                type: 'string',
+                enum: ['append', 'rebuild'],
+                description: 'action=docx_sync：append 只追加（默认，保留手改）；rebuild 整份重建（覆盖手改）。',
               },
               stretch_every: {
                 type: 'number',
@@ -3196,12 +3976,12 @@ export function apply(ctx) {
               return result.text
             }
             if (action === 'log') {
-              const result = doLog(args?.text)
+              const result = doLog(args?.text, new Date(), args?.raw_text)
               if (result.ok) await say(`记下了：${String(args?.text ?? '').slice(0, 60)}`)
               return result.text
             }
             if (action === 'think') {
-              const result = doThink(args?.text)
+              const result = doThink(args?.text, new Date(), args?.raw_text)
               if (result.ok) await say(`感想收下了：${String(args?.text ?? '').slice(0, 60)}`)
               return result.text
             }
@@ -3243,6 +4023,7 @@ export function apply(ctx) {
                 weeklyDay: args?.weekly_day,
                 adoptUntimedTodos: args?.adopt_untimed_todos,
                 reportCopyDir: args?.report_copy_dir,
+                docxFile: args?.docx_file,
                 stretchEvery: args?.stretch_every,
                 stretchStart: args?.stretch_start,
                 stretchEnd: args?.stretch_end,
@@ -3276,7 +4057,28 @@ export function apply(ctx) {
             if (action === 'plan_drop') return dropPlan(args?.ref).text
             if (action === 'plan_note') return addPlanNote(args?.ref, args?.text).text
             if (action === 'plan_import') return importPetTodos().text
-            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note。`
+            if (action === 'weekend_log') {
+              const result = addWeekendItem(args?.text, args?.type, args?.weekend ?? null, 'monday_review', new Date(), args?.raw_text)
+              if (result.ok) await say(`周末的变化记下了：${String(args?.text ?? args?.raw_text ?? '').slice(0, 60)}`)
+              return result.text
+            }
+            if (action === 'weekend_idea') {
+              const result = addWeekendIdea(args?.text, args?.type, new Date(), args?.raw_text)
+              return result.text
+            }
+            if (action === 'weekend_summary') return setWeekendSummary(args?.text, args?.weekend ?? null, new Date(), args?.raw_text).text
+            if (action === 'weekend_pull') return pullWeekendIdeas().text
+            if (action === 'weekend_list') return weekendListText()
+            if (action === 'weekend_trend') return weekendTrendText()
+            if (action === 'weekend_drop') return dropWeekendRef(args?.ref).text
+            if (action === 'docx_sync') {
+              const mode = args?.docx_mode === 'rebuild' ? 'rebuild' : 'append'
+              const result = await enqueueDocxExport(mode)
+              if (result.skipped) return result.text
+              if (!result.ok) return `Word 同步失败（${mode}）：${result.error ?? `退出码 ${result.code}`}。可以稍后再试，或者看看 python-docx 是否还在。`
+              return `已${mode === 'rebuild' ? '重建' : '追加'}到 ${store.config.docxFile}。`
+            }
+            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync。`
           },
         })
   })
@@ -3419,6 +4221,9 @@ export function apply(ctx) {
             lines.push(
               '- 用户说「打卡」「记一下今天学了什么」「这周怎么样」「我想学 XXX」「这个看完了」时，调用 gongwei 工具，不要自己编造。',
             )
+            lines.push(
+              '- 调 gongwei 记东西时（log / think / weekend_log / weekend_idea / weekend_summary），text 放你整理过的短条目，同时把用户这条消息里的原话一字不改地放进 raw_text——Word 汇总里显示的是原话，漏了 raw_text 那一段就只剩你的提炼。',
+            )
             return lines.join('\n')
           },
         })
@@ -3433,5 +4238,5 @@ export function apply(ctx) {
  * 这几件事（截断在哪断、气泡停多久）都靠肉眼看气泡是验不准的，
  * 必须能在测试里直接拿数字断言。它们本身是纯函数，导出没有副作用。
  */
-export const __test = { clip, bubbleDuration, flatText }
+export const __test = { clip, bubbleDuration, flatText, bestIntent }
 
