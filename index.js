@@ -1277,6 +1277,21 @@ function flatText(text) {
 }
 
 /**
+ * 被忽略得越多，提醒间隔越长：50 → 100 → 150 → 200 分钟封顶。
+ *
+ * 这是整个「不想动」方案里最关键的一条：**提醒的成本该由提醒者承担**。
+ * 人家不理我，说明这个时机对他没用，那正确的反应是放慢、而不是加响
+ * ——越催越急只会让人把整个提醒功能关掉，那样一条都收不到。
+ * 久坐和喝水共用同一个衰减规则，抽成函数是为了能单独测。
+ */
+function reminderInterval(every, ignored) {
+  const n = Number(every)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  const times = Math.min(Math.max(Number(ignored) || 0, 0), 3)
+  return n * (1 + times)
+}
+
+/**
  * 句读优先截断：宁可短一截，也不要停在半句话中间。
  *
  * 旧实现是 `slice(0, N) + '…'`，一句「看 B 站黑马程序员的 AI 名词解释视频，了解了机器学习」
@@ -3218,6 +3233,16 @@ export function apply(ctx) {
         ? '想学的池子是空的。'
         : `想学的池子：${openPlans} 条没做${donePlansToday > 0 ? `，今天划掉 ${donePlansToday} 条` : ''}。`,
     )
+    // 提醒的「回应情况」：只报事实，不评价。这两个数字是唯一能反映
+    // 「提醒到底有没有用」的证据——被催 6 次、主动报备 2 次，比「今天要加油」有用得多。
+    const st = store.flags[key]?.stretch
+    const wt = store.flags[key]?.water
+    const prompted = Number(st?.count) || 0
+    const moved = Number(st?.doneCount) || 0
+    const drank = Number(wt?.doneCount) || 0
+    if (prompted > 0 || moved > 0 || drank > 0) {
+      lines.push(`今天久坐提醒 ${prompted} 次，你主动报备动过 ${moved} 次；喝水 ${drank} 次。`)
+    }
     return lines.join('\n')
   }
 
@@ -3847,7 +3872,10 @@ export function apply(ctx) {
 
   /* ── 菜单 ── */
 
-  const MENU_LABELS = ['打个卡', '今天记录', '记条感想', '想学什么', '本周战绩']
+  // 「起来了」「喝过了」是给提醒用的反馈按钮：插件看不见人，只能靠这两句知道
+  // 「他其实刚动过/刚喝过」，否则刚坐下没多久又被催一遍。菜单是零输入成本的入口，
+  // 点一下就重置计时器，比让人打开对话框打一行字现实得多。
+  const MENU_LABELS = ['打个卡', '今天记录', '记条感想', '想学什么', '本周战绩', '起来了', '喝过了']
 
   async function registerMenu() {
     if (base === null) base = resolveBase()
@@ -3898,6 +3926,14 @@ export function apply(ctx) {
         const top = sortedPlans().filter((p) => !p.done).slice(0, 3).map((p) => `· ${p.text}`).join('  ')
         await say(`池子里 ${open.length} 条想学的：${top}${open.length > 3 ? '  ……' : ''}  看完了就说「这个看完了」。`)
       }
+      return
+    }
+    if (label === '起来了') {
+      await say(reportStretch(now))
+      return
+    }
+    if (label === '喝过了') {
+      await say(reportWater(now))
       return
     }
     // 「本周战绩」和「写周报」原来各占一项，可弹出的几乎是同一张卡——差别只有「已归档」三个字
@@ -4009,6 +4045,102 @@ export function apply(ctx) {
   }
 
   /**
+   * 手动报备：我刚起身动过 / 我刚喝过水。
+   *
+   * 为什么需要这个：插件没有摄像头，「人其实已经走过一圈了」它并不知道，
+   * 于是会在人家刚坐下没多久时又催一遍。让人亲手报一句，比任何传感器都准，
+   * 而且成本极低——一句话的事，却换掉一整天的「你怎么又来催」。
+   *
+   * 报备只重置计时器（lastTs = 现在），并清掉「被忽略」的账——人家回应了，
+   * 就不该再按「不理我」给他降频。
+   */
+  function reportStretch(now = new Date()) {
+    const key = dateKeyOf(now)
+    const prev = store.flags[key]?.stretch
+    const doneCount = (Number(prev?.doneCount) || 0) + 1
+    store.flags[key] = {
+      ...store.flags[key],
+      stretch: {
+        ...(prev ?? {}),
+        lastTs: now.getTime(),
+        lastAckTs: now.getTime(),
+        doneCount,
+        ignoredCount: 0,
+        snoozeUntil: 0,
+      },
+    }
+    saveStore(store)
+    const total = store.flags[key].stretch.count ?? 0
+    const tail = total > 0 ? `（今天被催了 ${total} 次）` : ''
+    return `记下了，你刚动过${tail}。计时器重置，下次提醒从现在起算。`
+  }
+
+  /** 手动报备喝水；顺手记一下今天喝了几次，周报里能给个真实数字。 */
+  function reportWater(now = new Date()) {
+    const key = dateKeyOf(now)
+    const prev = store.flags[key]?.water
+    const doneCount = (Number(prev?.doneCount) || 0) + 1
+    store.flags[key] = {
+      ...store.flags[key],
+      water: {
+        ...(prev ?? {}),
+        lastTs: now.getTime(),
+        lastAckTs: now.getTime(),
+        doneCount,
+        ignoredCount: 0,
+      },
+    }
+    saveStore(store)
+    return `记下了，今天第 ${doneCount} 次喝水。下一次提醒从现在起算。`
+  }
+
+  /**
+   * 「先不动」：明确告诉我这一次不照做。
+   *
+   * 这不是失败，是有效反馈——说明提醒的时机不对，或者这会儿真的腾不出手。
+   * 所以它做的事是「推迟 + 记账」：15 分钟后再问一次，同时把「被忽略次数」+1，
+   * 次数越多，后面的提醒间隔越长（见 maybeStretch 的 effectiveEvery）。
+   * 攒到 3 次就直接当天收工，不再问——被提醒的人不该为打断付出代价。
+   */
+  function snoozeStretch(now = new Date(), minutes = 15) {
+    const key = dateKeyOf(now)
+    const prev = store.flags[key]?.stretch ?? {}
+    const ignoredCount = (Number(prev.ignoredCount) || 0) + 1
+    const state = {
+      ...prev,
+      snoozeUntil: now.getTime() + minutes * 60_000,
+      ignoredCount,
+    }
+    store.flags[key] = { ...store.flags[key], stretch: state }
+    saveStore(store)
+    if (ignoredCount >= 3) {
+      state.muteUntil = endOfDay(now)
+      store.flags[key] = { ...store.flags[key], stretch: state }
+      saveStore(store)
+      return '行，那我今天不再催你起来了。想动的时候说一句「起来了」，我照样记。'
+    }
+    return `好，${minutes} 分钟后再问你一次。今天已经说过 ${ignoredCount} 次「先不动」了，我这边会把提醒放慢。`
+  }
+
+  /** 「今天别催起来」：当天剩余时间不再提醒久坐。喝水是另一件事，要关得单独说。 */
+  function muteStretchToday(now = new Date()) {
+    const key = dateKeyOf(now)
+    store.flags[key] = {
+      ...store.flags[key],
+      stretch: { ...(store.flags[key]?.stretch ?? {}), muteUntil: endOfDay(now) },
+    }
+    saveStore(store)
+    return '今天不再催你起来了。想动的时候说一句「起来了」，我照样记。'
+  }
+
+  /** 当天 23:59:59 的时间戳：拿来做「今天之内」的各种截止。 */
+  function endOfDay(now) {
+    const end = new Date(now)
+    end.setHours(23, 59, 59, 999)
+    return end.getTime()
+  }
+
+  /**
    * 久坐提醒：按「今天打卡时刻」起算，每 stretchEvery 分钟喊一次起来走走。
    *
    * 为什么锚在打卡而不是固定钟点：这人来得晚（周一常下午两点多），固定 09:30 起算会让
@@ -4016,6 +4148,11 @@ export function apply(ctx) {
    * 午休时段（12:00-13:30）不提醒、也不累计——到了午休就把计时器推到现在，吃完饭重新起算，
    * 否则一回来就立刻触发一条，毫无意义。
    * 每条的 eventId 带「日期+当天第几条」，靠 im-notifier 的幂等保证同一拍不会重复推。
+   *
+   * 2026-12-02 加了三层「别烦人」的机制，因为用户反馈两件事：
+   *   1) 他其实起身走过了，插件不知道，没一会儿又催——所以有「刚动过」手动报备（reportStretch）；
+   *   2) 他不想动的时候，提醒毫无作用还添烦——所以有「先不动」（snoozeStretch）与
+   *      「今天别催了」（muteStretchToday），并且被忽略次数会真的把间隔拉长。
    */
   async function maybeStretch(now) {
     const every = Number(store.config.stretchEvery)
@@ -4044,11 +4181,28 @@ export function apply(ctx) {
       saveStore(store)
       return
     }
-    if (now.getTime() - stretch.lastTs < every * 60_000) return
+    // 今天已经说「别催了」，或者刚说过「先不动」，这一拍就让路
+    if (typeof stretch.muteUntil === 'number' && now.getTime() < stretch.muteUntil) return
+    if (typeof stretch.snoozeUntil === 'number' && now.getTime() < stretch.snoozeUntil) return
+    /**
+     * 被忽略得越多，间隔越长（50 → 100 → 150 → 200 分钟封顶）。
+     * 这是整个「不想动」方案里最关键的一条：**提醒的成本该由提醒者承担**。
+     * 人家不理我，说明这个时机的提醒对他没用，那正确的反应是放慢、而不是加响。
+     */
+    const ignored = Number(stretch.ignoredCount) || 0
+    const effectiveEvery = reminderInterval(every, ignored)
+    if (now.getTime() - stretch.lastTs < effectiveEvery * 60_000) return
+    // 上一拍提醒出去之后没有任何回应（没报备过「刚动过」），记一次被忽略
+    const lastPromptTs = Number(stretch.lastPromptTs) || 0
+    const lastAckTs = Number(stretch.lastAckTs) || 0
+    const ignoredNow = lastPromptTs > 0 && lastAckTs < lastPromptTs ? ignored + 1 : ignored
     const count = (Number(stretch.count) || 0) + 1
-    store.flags[key] = { ...store.flags[key], stretch: { lastTs: now.getTime(), count } }
+    store.flags[key] = {
+      ...store.flags[key],
+      stretch: { ...stretch, lastTs: now.getTime(), count, lastPromptTs: now.getTime(), ignoredCount: ignoredNow },
+    }
     saveStore(store)
-    const text = stretchText(count, every)
+    const text = stretchText(count, every, ignoredNow)
     // 用「出声」版而不是普通气泡：2026-11-26 用户反馈 50 分钟提醒他完全没感知到。
     // 查下来提醒其实准点发了 6 次（桌宠日志里 14:20/16:50 都能看到气泡输入区，
     // 说明气泡真的渲染了），但气泡只在屏幕角落停 6~22 秒，他一投入就看不见。
@@ -4060,7 +4214,15 @@ export function apply(ctx) {
     }
   }
 
-  /** 久坐提醒的措辞：轮换几套，避免一天里同一句话刷八遍。 */  function stretchText(count, every) {
+  /**
+   * 久坐提醒的措辞：轮换几套，避免一天里同一句话刷八遍。
+   *
+   * 第一条额外带一句「不想动怎么拒」——出口只讲一次就够了，
+   * 每条都提反而像在推销，也吃气泡长度。
+   * 被忽略过一轮之后（ignored > 0），末尾换成一句很短的软话，
+   * 让人知道「我知道你刚才没理我，所以我把间隔放长了」，而不是装没看见。
+   */
+  function stretchText(count, every, ignored = 0) {
     // 每条都带一个「现在就能做」的具体动作：光说「起来走走」对肩颈酸痛没用，
     // 说了做哪三下才会真的做。控制在 120 字以内（桌宠气泡上限）。
     const lines = [
@@ -4071,7 +4233,42 @@ export function apply(ctx) {
       `久坐提醒：肩膀往后绕 10 圈、再往前绕 10 圈，慢慢来不使劲。`,
       `站起来伸个懒腰，双手往上够 10 秒，重复 3 次，顺便深呼吸。`,
     ]
-    return lines[(count - 1) % lines.length]
+    let text = lines[(Math.max(count, 1) - 1) % lines.length]
+    if (count === 1) text += ' 不想动就说「先不动」，我过会儿再来。'
+    else if (ignored > 0) text += ' 不想动就再说一声，我把间隔放长了。'
+    return text
+  }
+
+  /**
+   * 「这杯先不喝」：跟「先不动」同一个逻辑——推迟 15 分钟、记账、攒够就当天收工。
+   * 喝水本来就比活动更容易被忽略（不渴就不想喝），所以这里不必说教，
+   * 只把节奏交回给他：你说了不喝，我就不追问。
+   */
+  function snoozeWater(now = new Date(), minutes = 15) {
+    const key = dateKeyOf(now)
+    const prev = store.flags[key]?.water ?? {}
+    const ignoredCount = (Number(prev.ignoredCount) || 0) + 1
+    const state = { ...prev, snoozeUntil: now.getTime() + minutes * 60_000, ignoredCount }
+    store.flags[key] = { ...store.flags[key], water: state }
+    saveStore(store)
+    if (ignoredCount >= 3) {
+      state.muteUntil = endOfDay(now)
+      store.flags[key] = { ...store.flags[key], water: state }
+      saveStore(store)
+      return '好，那今天不催你喝水了。想起的时候自己喝一口，跟我说一声我记着。'
+    }
+    return `${minutes} 分钟后再提一次。今天已经说过 ${ignoredCount} 次不喝了，我把喝水提醒也放慢。`
+  }
+
+  /** 「今天别催喝水了」。 */
+  function muteWaterToday(now = new Date()) {
+    const key = dateKeyOf(now)
+    store.flags[key] = {
+      ...store.flags[key],
+      water: { ...(store.flags[key]?.water ?? {}), muteUntil: endOfDay(now) },
+    }
+    saveStore(store)
+    return '今天不催你喝水了。'
   }
 
   /**
@@ -4081,6 +4278,9 @@ export function apply(ctx) {
    * 但有一处额外避让：桌宠同一时刻只显示一句气泡，后者会顶掉前者。
    * 所以如果刚刚（90 秒内）已经被久坐提醒叫过一次，这一拍就先让路、不更新计时器，
    * 下一分钟再试——这样两句话不会撞在一起，只会差一分钟先后响。
+   *
+   * 2026-12-02 起跟久坐同一套「被忽略就放慢」：连续不理，间隔会拉长；
+   * 说一句「喝了」就重置，说「先不喝」就推迟。
    */
   async function maybeWater(now) {
     const every = Number(store.config.waterEvery)
@@ -4108,14 +4308,26 @@ export function apply(ctx) {
       saveStore(store)
       return
     }
-    if (now.getTime() - water.lastTs < every * 60_000) return
+    // 今天说过「别催了」，或者刚说过「先不喝」，这一拍让路
+    if (typeof water.muteUntil === 'number' && now.getTime() < water.muteUntil) return
+    if (typeof water.snoozeUntil === 'number' && now.getTime() < water.snoozeUntil) return
+    // 跟久坐一样：不理会就往后退，别越催越急
+    const ignoredW = Number(water.ignoredCount) || 0
+    const effectiveEveryW = reminderInterval(every, ignoredW)
+    if (now.getTime() - water.lastTs < effectiveEveryW * 60_000) return
     // 让路：久坐刚响过就别紧跟着响，下一拍再来
     const stretch = store.flags[key]?.stretch
     if (stretch && typeof stretch.lastTs === 'number' && now.getTime() - stretch.lastTs < 90_000) return
+    const lastPromptTsW = Number(water.lastPromptTs) || 0
+    const lastAckTsW = Number(water.lastAckTs) || 0
+    const ignoredNowW = lastPromptTsW > 0 && lastAckTsW < lastPromptTsW ? ignoredW + 1 : ignoredW
     const count = (Number(water.count) || 0) + 1
-    store.flags[key] = { ...store.flags[key], water: { lastTs: now.getTime(), count } }
+    store.flags[key] = {
+      ...store.flags[key],
+      water: { ...water, lastTs: now.getTime(), count, lastPromptTs: now.getTime(), ignoredCount: ignoredNowW },
+    }
     saveStore(store)
-    const text = waterText(count, every)
+    const text = waterText(count, every, ignoredNowW)
     await sayWithVoice(text, 'desktop', 40_000)
     if (store.config.waterToIm === true && imOptIn()?.enabled === true) {
       await imNotifier.send(`water:${key}:${count}`, `小鱼提醒：${text}`)
@@ -4123,7 +4335,7 @@ export function apply(ctx) {
   }
 
   /** 喝水提醒的措辞：轮换，避免一天八遍同一句。 */
-  function waterText(count, every) {
+  function waterText(count, every, ignored = 0) {
     const lines = [
       `又 ${every} 分钟啦，喝几口水吧——顺手把杯子加满，省得等下懒得去接。`,
       `喝水时间到。别一口气灌，慢慢喝半杯，剩下的放在手边慢慢喝完。`,
@@ -4132,7 +4344,10 @@ export function apply(ctx) {
       `喝口水吧。脖子发紧有一部分就是水喝少了，血液黏了肌肉更容易僵。`,
       `又到点了，起来接杯水——这一趟也算活动，肩膀能松一点。`,
     ]
-    return lines[(count - 1) % lines.length]
+    let text = lines[(Math.max(count, 1) - 1) % lines.length]
+    if (count === 1) text += ' 刚喝过就说「喝过了」，不渴就说「先不喝」。'
+    else if (ignored > 0) text += ' 不渴就再说一声，我把间隔放长了。'
+    return text
   }
 
   /**
@@ -4387,8 +4602,11 @@ export function apply(ctx) {
             'action=book_status 改一本书的状态，ref 或 book 指哪本，status=reading/done/want；' +
             'action=book_show 看一本书记了什么（不填 book 就看书单概览），阅读全文用；' +
             'action=book_drop 删一条读书记录，ref 是关键词。' +
+            '提醒反馈（插件看不见人，只能靠用户说）：' +
+            'action=stretch_done 用户说他刚起来走动过 / 刚活动过；action=stretch_snooze 说这次先不动；action=stretch_mute 说今天别再催久坐；' +
+            'action=water_done 说刚喝过水；action=water_snooze 说这次先不喝；action=water_mute 说今天别再催喝水。' +
             '用户说「我开始读 X 了」「这本书读完了」「摘一句」「书里有句」「书友说」「我觉得这本书」时用这些 action；摘录必须保留原文，不要改写、不要替我归纳——我的总结放 book_thought。' +
-            '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」「周末小变化」「这周末我…」「记个周末灵感」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
+            '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」「周末小变化」「这周末我…」「记个周末灵感」「我起来了」「刚喝过水」「先不动」「别催了」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
           parameters: {
             type: 'object',
             properties: {
@@ -4426,6 +4644,12 @@ export function apply(ctx) {
                   'book_status',
                   'book_show',
                   'book_drop',
+                  'stretch_done',
+                  'stretch_snooze',
+                  'stretch_mute',
+                  'water_done',
+                  'water_snooze',
+                  'water_mute',
                 ],
                 description: '要执行的动作。',
               },
@@ -4659,7 +4883,17 @@ export function apply(ctx) {
               return target === '' ? readingShelfText() : readingBookText(target)
             }
             if (action === 'book_drop') return dropReadingRef(args?.ref ?? args?.text).text
-            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync / book_add / book_quote / book_note / book_thought / book_status / book_show / book_drop。`
+            /**
+             * 提醒反馈：用户说「我起来了」「刚喝过水」「先不动」时走这里。
+             * 这六个 action 存在的唯一理由是——插件没有眼睛，只能靠人告诉它。
+             */
+            if (action === 'stretch_done') return reportStretch()
+            if (action === 'stretch_snooze') return snoozeStretch()
+            if (action === 'stretch_mute') return muteStretchToday()
+            if (action === 'water_done') return reportWater()
+            if (action === 'water_snooze') return snoozeWater()
+            if (action === 'water_mute') return muteWaterToday()
+            return `不认识的 action「${action}」。可用：checkin / log / think / status / week / config / profile / plan_add / plan_list / plan_today / plan_done / plan_undo / plan_drop / plan_note / weekend_log / weekend_idea / weekend_summary / weekend_pull / weekend_list / weekend_trend / weekend_drop / docx_sync / book_add / book_quote / book_note / book_thought / book_status / book_show / book_drop / stretch_done / stretch_snooze / stretch_mute / water_done / water_snooze / water_mute。`
           },
         })
   })
@@ -4693,6 +4927,13 @@ export function apply(ctx) {
     ['想法', ['想法', '书想法', '读后感', 'book-thought']],
     ['读完了', ['读完了', '读完', '看完这本书', 'book-done']],
     ['书记', ['这本', '书记', 'book-show']],
+    // 提醒反馈：插件看不见人，只能靠这几句知道「他刚动过 / 刚喝过 / 这会儿不想」。
+    // 放在最后但靠「最长匹配」生效，不会抢前面动词的位置。
+    ['起来了', ['起来了', '我动了', '动了', '起身了', '走动了', '活动过了', 'stretch-done']],
+    ['喝过了', ['喝过了', '喝了', '喝完水了', 'water-done']],
+    ['先不动', ['先不动', '不想动', '现在不动', '待会儿再动', 'stretch-snooze']],
+    ['先不喝', ['先不喝', '不渴', '不想喝', 'water-snooze']],
+    ['别催了', ['别催了', '今天别催', '别提醒了', 'mute']],
   ]
 
   /** 动词别名 → 规范动词，长的在前，保证最长匹配。 */
@@ -4727,8 +4968,8 @@ export function apply(ctx) {
     return commands.register({
           name: 'gongwei',
           description:
-            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>',
-          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号 / 读 <书名> / 摘 <原文> / 旁注 / 想法 / 读完了' },
+            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜别催了',
+          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号 / 读 <书名> / 摘 <原文> / 旁注 / 想法 / 读完了 / 起来了 / 喝过了 / 先不动 / 先不喝 / 别催了' },
           handler: async (invocation) => {
             const { verb, text, unknown } = parseCommand(invocation?.rawInput)
             if (verb === '' && unknown) {
@@ -4821,9 +5062,28 @@ export function apply(ctx) {
             if (verb === '书记') {
               return { kind: 'success', text: text === '' ? readingShelfText() : readingBookText(text) }
             }
+            if (verb === '起来了') {
+              const reply = reportStretch()
+              await say(reply)
+              return { kind: 'success', text: reply }
+            }
+            if (verb === '喝过了') {
+              const reply = reportWater()
+              await say(reply)
+              return { kind: 'success', text: reply }
+            }
+            if (verb === '先不动') return { kind: 'success', text: snoozeStretch() }
+            if (verb === '先不喝') return { kind: 'success', text: snoozeWater() }
+            if (verb === '别催了') {
+              // 「别催了」不区分对象时，两边一起停——用户说这四个字多半是烦透了，
+              // 这时候还追问「是别催久坐还是别催喝水」只会更烦。
+              const a = muteStretchToday()
+              const b = muteWaterToday()
+              return { kind: 'success', text: `${a}\n${b}` }
+            }
             return {
               kind: 'error',
-              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>。读书记的面板在设置 → 读书记。',
+              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜别催了。读书记的面板在设置 → 读书记。',
             }
           },
         })
@@ -4842,6 +5102,9 @@ export function apply(ctx) {
               '- 用户说「打卡」「记一下今天学了什么」「这周怎么样」「我想学 XXX」「这个看完了」时，调用 gongwei 工具，不要自己编造。',
             )
             lines.push(
+              '- 用户说「我起来了」「刚喝过水」时，调 gongwei 工具（action=stretch_done / water_done），不要只在嘴上应；说「先不动」「先不喝」「别催了」时调对应的 snooze / mute。这是插件唯一能学到「他其实做过了」的渠道。',
+            )
+            lines.push(
               '- 调 gongwei 记东西时（log / think / weekend_log / weekend_idea / weekend_summary），text 放你整理过的短条目，同时把用户这条消息里的原话一字不改地放进 raw_text——Word 汇总里显示的是原话，漏了 raw_text 那一段就只剩你的提炼。',
             )
             return lines.join('\n')
@@ -4858,5 +5121,5 @@ export function apply(ctx) {
  * 这几件事（截断在哪断、气泡停多久）都靠肉眼看气泡是验不准的，
  * 必须能在测试里直接拿数字断言。它们本身是纯函数，导出没有副作用。
  */
-export const __test = { clip, bubbleDuration, flatText, bestIntent }
+export const __test = { clip, bubbleDuration, flatText, bestIntent, reminderInterval }
 

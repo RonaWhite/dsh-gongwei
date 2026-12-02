@@ -24,6 +24,7 @@
 9. **持久记忆**：所有数据落盘在 `DSH_HOME/dsh-gongwei/state.json`，并且每天的最新状态会进入对话上下文——你直接问「我这周怎么样」我就知道，不需要你复述。
 10. **桌宠也知道**：同一个摘要还会挂到 dsh-pet 的对话记忆槽（`petApi7340.memory`）上，所以你跟小鱼聊天时它也知道你今天几点到、学了什么、连续几天了。
 11. **读书记**：收书、收书里的原句、收书友的评论、收你自己的判断。四层按「谁说的」分开存——摘录是作者的原话，旁注是别人的话，想法才是你的。详见下面「读书记」一节。
+12. **久坐与喝水提醒**：工作日定时提醒起来走动、喝水，**并且能被回话**：说「起来了」「喝过了」立刻重置计时器（菜单里也有这两个常驻项）；说「先不动」「先不喝」推迟 15 分钟；说「别催了」当天不再发。提醒发出去没人理，间隔会自己拉长（最长 4 倍），回应一次就清零。详见下面「久坐与喝水提醒」一节。
 
 ## 成长手记
 
@@ -225,8 +226,36 @@ python tools/docx-export.py --data-dir <GONGWEI 数据目录> --out <docx 路径
   "adoptUntimedTodos": true, // 桌宠待办里没设截止时间的原生条目，自动收进「想学的」池子并补上 [想学] 标记；
                              // 带截止时间的是限期任务，留在待办当任务不动。设 false 退回老行为（原生待办一律不碰）
   "docxFile": ""             // Word 汇总文件绝对路径；空串=关掉
+  // —— 久坐 / 喝水提醒 ——
+  "stretchEvery": 50,        // 久坐提醒间隔分钟数，0=关
+  "stretchStart": "09:30",   // 提醒时段起止
+  "stretchEnd": "18:00",
+  "waterEvery": 60,          // 喝水提醒间隔分钟数，0=关
+  "waterStart": "09:30",
+  "waterEnd": "21:00",
+  "quietStart": "12:30,18:30", // 静止时段起点：这期间一条提醒都不发（午饭午睡 / 晚饭）
+  "quietEnd": "14:00,19:30"    // 静止时段终点，与 quietStart 一一对应，多段用逗号分隔
 }
 ```
+
+## 久坐与喝水提醒
+
+工作日按「当天打卡时刻」起算（比配置的 `stretchStart` 和打卡时刻中取更晚的那个），每 `stretchEvery` / `waterEvery` 分钟提醒一次，超出 `stretchEnd` / `waterEnd` 就停。周末、静止时段（`quietStart`–`quietEnd`）一律不发；久坐和喝水彼此避让 90 秒，不会同一分钟撞车。
+
+**核心设计：提醒可以被回话，而且被忽略就自己放慢。**
+
+| 入口 | 行为 | 落盘字段 |
+| --- | --- | --- |
+| `起来` / `起来了` / `我动了` / `stretch_done` | 把 `lastTs` 推到当前（计时器重置），`doneCount + 1`，`ignoredCount` 清零 | `flags[key].stretch.{lastTs,doneCount,lastAckTs,ignoredCount}` |
+| `先不动` / `stretch_snooze` | `snoozeUntil = now + 15min`，`ignoredCount + 1`；累计到 3 次 → `muteUntil = 当天结束` | 同上 |
+| `别催了` / `stretch_mute` | `muteUntil = 当天 23:59:59` | 同上 |
+| 喝水三个动作同构 | `water_done` / `water_snooze` / `water_mute` | `flags[key].water.*` |
+
+衰减规则抽成了纯函数 `reminderInterval(every, ignored)`：`every × (1 + min(ignored, 3))`，即 50 → 100 → 150 → 200 分钟封顶。**理由：提醒的成本该由提醒者承担**——人家不理说明时机不对，继续加响只会让人把功能整个关掉。
+
+`doStatus()` 最后一行会报「今天久坐提醒 N 次，你主动报备动过 M 次；喝水 K 次」，这是唯一能反映提醒有效性的数据。
+
+桌宠右键菜单里「起来了」「喝过了」是两个常驻项（`MENU_LABELS` 末尾），零输入成本。
 
 ## 数据文件
 

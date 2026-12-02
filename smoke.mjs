@@ -1979,6 +1979,124 @@ check('R 没有 error 日志', logsR.every(([level]) => level !== 'error'), logs
 teardown(r.disposers)
 fs.rmSync(homeR, { recursive: true, force: true })
 
+/* ── 相位 S：提醒反馈（刚动过 / 喝过了 / 先不动 / 别催了 / 被忽略就放慢） ── */
+console.log('\n[S] 提醒反馈')
+const homeS = fs.mkdtempSync(path.join(os.tmpdir(), 'gongwei-s-'))
+process.env.DSH_HOME = homeS
+const logsS = []
+const s = makeCtx(logsS, null, makeWebServer(), makeConnection())
+// 截下菜单注册请求，才能验证「起来了 / 喝过了」真的进了右键菜单
+const fetchesS = []
+const originalFetchS = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  const u = String(url)
+  fetchesS.push({ url: u, init })
+  if (u.includes('/menu/events')) {
+    // 必须真的等一下：这个端点是「长轮询」，立刻返回会让插件死循环空转，
+    // 几秒钟就把堆吃干净（第一版就是这么 OOM 的）。
+    await new Promise((r) => setTimeout(r, 120))
+    return { text: async () => JSON.stringify({ ok: true, events: {} }) }
+  }
+  if (u.includes('/config')) return { text: async () => JSON.stringify({ main: {} }) }
+  if (u.includes('/todos')) return { text: async () => JSON.stringify({ ok: true, todos: [] }) }
+  return { text: async () => JSON.stringify({ ok: true }) }
+}
+const pluginS = await import(`./index.js?s=1`)
+pluginS.apply(s.ctx)
+await new Promise((resolve) => setTimeout(resolve, 150))
+
+const STATE_FILE_S = path.join(homeS, 'dsh-gongwei', 'state.json')
+const readS = () => JSON.parse(fs.readFileSync(STATE_FILE_S, 'utf8'))
+const toolS = s.registered.tools.find((t) => t.name === 'gongwei')
+const callS = (args) => toolS.execute(args, {})
+const cmdS = (raw) => s.registered.commands.find((c) => c.name === 'gongwei').handler({ rawInput: raw })
+
+// ① 纯函数：被忽略得越多，间隔越长，且封顶
+const ri = pluginS.__test.reminderInterval
+check('没被忽略时用原间隔', ri(50, 0) === 50, ri(50, 0))
+check('忽略一次翻倍', ri(50, 1) === 100, ri(50, 1))
+check('忽略两次三倍', ri(50, 2) === 150, ri(50, 2))
+check('忽略三次四倍封顶', ri(50, 3) === 200 && ri(50, 9) === 200, [ri(50, 3), ri(50, 9)])
+check('关掉的提醒间隔为 0', ri(0, 2) === 0, ri(0, 2))
+check('负数被当成没忽略', ri(50, -5) === 50, ri(50, -5))
+
+// ② 「起来了」：计时器重置、记一次「主动动过」
+const doneS = await callS({ action: 'stretch_done' })
+check('起来了有回执', doneS.includes('刚动过'), doneS)
+const stS1 = readS().flags[todayKey]?.stretch
+check('起来了把 lastTs 推到当前', typeof stS1.lastTs === 'number' && Math.abs(stS1.lastTs - Date.now()) < 5000, stS1.lastTs)
+check('起来了记了主动动过次数', stS1.doneCount === 1, stS1.doneCount)
+check('起来了保留被提醒次数（不抹掉历史）', stS1.count === undefined || typeof stS1.count === 'number', stS1.count)
+
+// ③ 报备会清掉「被忽略」的账——人家回应了，就不该再按「不理我」降频
+fs.writeFileSync(STATE_FILE_S, JSON.stringify({ ...readS(), flags: { [todayKey]: { stretch: { lastTs: Date.now(), count: 3, ignoredCount: 2, doneCount: 1 } } } }, null, 2))
+await callS({ action: 'stretch_done' })
+check('报备后清掉被忽略计数', readS().flags[todayKey].stretch.ignoredCount === 0, readS().flags[todayKey].stretch.ignoredCount)
+
+// ④ 「喝过了」：重置喝水计时器并计数
+const drankS = await callS({ action: 'water_done' })
+check('喝过了有回执且带次数', drankS.includes('第 1 次喝水'), drankS)
+check('喝过了重置喝水计时器', Math.abs(readS().flags[todayKey].water.lastTs - Date.now()) < 5000)
+
+// ⑤ 「先不动」：推迟 + 记账；连着三次就当天收工
+const snoozeS = await callS({ action: 'stretch_snooze' })
+check('先不动给推迟回执', snoozeS.includes('分钟后再问'), snoozeS)
+const stS2 = readS().flags[todayKey].stretch
+check('先不动设了 snoozeUntil', stS2.snoozeUntil > Date.now(), stS2.snoozeUntil)
+check('先不动记了一次被忽略', stS2.ignoredCount === 1, stS2.ignoredCount)
+await callS({ action: 'stretch_snooze' })
+const third = await callS({ action: 'stretch_snooze' })
+check('第三次先不动就当天收工', third.includes('今天不再催'), third)
+check('收工记了 muteUntil', readS().flags[todayKey].stretch.muteUntil > Date.now())
+check('收工后 ignoredCount 到 3', readS().flags[todayKey].stretch.ignoredCount === 3)
+
+// ⑥ 「别催了」：久坐喝水一起停
+const muteS = await callS({ action: 'stretch_mute' })
+check('别催久坐有回执', muteS.includes('不再催你起来'), muteS)
+const both = await cmdS('别催了')
+check('命令「别催了」两边一起停', both.text.includes('不再催你起来') && both.text.includes('不催你喝水'), both.text)
+
+// ⑦ 「先不喝」独立于久坐
+const snoozeW = await callS({ action: 'water_snooze' })
+check('先不喝有回执', snoozeW.includes('分钟后再提'), snoozeW)
+
+// ⑧ 命令层：六个动词都能认出来
+const cmdDone = await cmdS('起来了')
+check('命令「起来了」生效', cmdDone.kind === 'success' && cmdDone.text.includes('刚动过'), cmdDone)
+const cmdDrank = await cmdS('喝过了')
+check('命令「喝过了」生效', cmdDrank.kind === 'success' && cmdDrank.text.includes('喝水'), cmdDrank)
+const cmdSnooze = await cmdS('先不动')
+check('命令「先不动」生效', cmdSnooze.kind === 'success' && cmdSnooze.text.includes('分钟后再问'), cmdSnooze)
+check('命令「先不喝」生效', (await cmdS('先不喝')).kind === 'success')
+check('别名「我动了」也认', (await cmdS('我动了')).text.includes('刚动过'))
+check('别名「喝了」也认', (await cmdS('喝了')).text.includes('喝水'))
+check('认不出的说法仍然报错（没被这些动词抢走）', (await cmdS('胡说八道')).kind === 'error')
+
+// ⑨ 状态里能看到「被催几次 / 主动报备几次」
+// 注意：不能往 state.json 里写一份假的期待它读回来——插件把 store 读进闭包了，
+// 手改文件不重载不生效。这里用插件自己累计出来的真实数字来断言。
+const stNow = readS().flags[todayKey]?.stretch ?? {}
+const wtNow = readS().flags[todayKey]?.water ?? {}
+const expectPrompt = Number(stNow.count) || 0
+const expectMoved = Number(stNow.doneCount) || 0
+const expectDrank = Number(wtNow.doneCount) || 0
+const statusS = await callS({ action: 'status' })
+check('状态里报久坐提醒次数', statusS.includes(`久坐提醒 ${expectPrompt} 次`), [statusS, expectPrompt])
+check('状态里报主动动过次数', statusS.includes(`主动报备动过 ${expectMoved} 次`), [statusS, expectMoved])
+check('状态里报喝水次数', statusS.includes(`喝水 ${expectDrank} 次`), [statusS, expectDrank])
+check('这几次报备确实被累计了', expectMoved >= 3 && expectDrank >= 2, [expectMoved, expectDrank])
+
+// ⑩ 菜单里出现两个新的反馈项
+const menuCallS = fetchesS.find((f) => f.url.includes('/menu/item'))
+const menuLabelsS = menuCallS ? JSON.parse(menuCallS.init.body).labels : []
+check('菜单里有「起来了」', menuLabelsS.includes('起来了'), menuLabelsS)
+check('菜单里有「喝过了」', menuLabelsS.includes('喝过了'), menuLabelsS)
+check('S 没有 error 日志', logsS.every(([level]) => level !== 'error'), logsS)
+
+globalThis.fetch = originalFetchS
+teardown(s.disposers)
+fs.rmSync(homeS, { recursive: true, force: true })
+
 fs.rmSync(homeB, { recursive: true, force: true })
 fs.rmSync(homeC, { recursive: true, force: true })
 fs.rmSync(homeD, { recursive: true, force: true })
