@@ -1,6 +1,6 @@
 {
   "name": "dsh-gongwei",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "description": "Workday check-in, daily study log, a wishlist of things to learn, a reading journal (books, quotes, reader notes, own thoughts), weekly report and persistent memory, surfaced through the dsh-pet desktop pet.",

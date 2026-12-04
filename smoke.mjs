@@ -299,6 +299,34 @@ check('配置落盘', readA().config.reminderTime === '21:15' && readA().config.
 const badDay = await callA({ action: 'config', weekly_day: 9 })
 check('坏周报日被拒', badDay.includes('1（周一）'), badDay)
 
+// 提前收工：默认周五 17:00 后不催。写法「星期几:HH:MM」，写坏了要能明确报错
+check('默认周五 17:00 收工', readA().config.earlyOff === '5:17:00', readA().config.earlyOff)
+const badOff = await callA({ action: 'config', early_off: '周五五点' })
+check('坏收工时间被拒', badOff.includes('星期几:HH:MM'), badOff)
+const goodOff = await callA({ action: 'config', early_off: '5:17:30，6:12:00' })
+check('好收工时间被接受', goodOff.includes('周五 17:30') && goodOff.includes('周六 12:00'), goodOff)
+check('收工时间归一化落盘', readA().config.earlyOff === '5:17:30,6:12:00', readA().config.earlyOff)
+const offCfg = await callA({ action: 'config', early_off: '' })
+check('空字符串关掉收工静默', offCfg.includes('提前收工：关') && readA().config.earlyOff === '', offCfg)
+await callA({ action: 'config', early_off: '5:17:00' })
+
+// 纯函数：解析「星期几:HH:MM」（不依赖当前时间，直接断言取值）
+const peo = pluginA.__test.parseEarlyOff
+check('解析周五 17:00', JSON.stringify(peo('5:17:00')) === JSON.stringify({ day: 5, at: 1020 }), peo('5:17:00'))
+check('解析周日 09:05', JSON.stringify(peo('7:9:05')) === JSON.stringify({ day: 7, at: 545 }), peo('7:9:05'))
+check('星期几越界被拒', peo('8:17:00') === null, peo('8:17:00'))
+check('分钟越界被拒', peo('5:17:99') === null, peo('5:17:99'))
+check('缺分钟被拒', peo('5:17') === null, peo('5:17'))
+
+// 纯函数：过了点才算收工，没到点/别的日子都不算
+const awe = pluginA.__test.isAfterWorkEnd
+const rules517 = [{ day: 5, at: 17 * 60 }]
+const atFri = (h, m) => new Date(2026, 10, 20, h, m) // 2026-11-20 是周五
+check('周五 17:30 算收工', awe(rules517, atFri(17, 30)) === true)
+check('周五 16:59 不算', awe(rules517, atFri(16, 59)) === false)
+check('周四 18:00 不算', awe(rules517, new Date(2026, 10, 19, 18, 0)) === false)
+check('规则为空不算收工', awe([], atFri(23, 0)) === false)
+
 teardown(a.disposers)
 check('A 无 error 日志', logsA.every(([lvl]) => lvl !== 'error'))
 

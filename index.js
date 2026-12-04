@@ -113,7 +113,32 @@ const splitQuiet = (value) => String(value ?? '').split(/[,，]/).map((s) => s.t
 
 const WEEKDAY_NAMES = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
+/**
+ * 解析「提前收工」配置的单个条目，写成「星期几:HH:MM」，例如 '5:17:00' = 周五 17:00 起不再催。
+ * 星期几取 1（周一）… 7（周日），跟 weeklyDay 同一套编号，省得用户记两套。
+ * 返回 { day, at }（at 是当天分钟数），写坏了返回 null。
+ */
+function parseEarlyOff(entry) {
+  const m = /^([1-7])\s*[:：]\s*(\d{1,2}):(\d{2})$/.exec(String(entry ?? '').trim())
+  if (m === null) return null
+  const day = Number(m[1])
+  const at = parseHm(`${m[2]}:${m[3]}`)
+  if (at === null) return null
+  return { day, at }
+}
+
 const isWeekend = (d) => d.getDay() === 0 || d.getDay() === 6
+
+/**
+ * 现在是不是「已经收工」：命中的那一天且过了点，就一直静到当天结束。
+ * 抽成纯函数是为了能测——不然只能等到真周五下午才知道对不对。
+ */
+function isAfterWorkEnd(rules, now) {
+  if (!Array.isArray(rules) || rules.length === 0) return false
+  const weekday = now.getDay() === 0 ? 7 : now.getDay()
+  const m = now.getHours() * 60 + now.getMinutes()
+  return rules.some((rule) => rule.day === weekday && m >= rule.at)
+}
 
 /** 该日所在周的周一（本地 0 点）。 */
 function weekStartOf(d) {
@@ -523,6 +548,15 @@ const DEFAULT_CONFIG = {
    */
   quietStart: '12:30,18:30',
   quietEnd: '14:00,19:30',
+  /**
+   * 提前收工：某些工作日到点就走人，这之后一条催促都不发（默认周五 17:00 之后）。
+   *
+   * 用户的实际作息：周五下午五点就收拾东西走，那时人已经不在工位，久坐/喝水/写记录/
+   * 待办到期这些提醒全是空响。写法是「星期几:HH:MM」（1=周一 … 7=周日），多段用逗号
+   * 分隔，例如 '5:17:00'；空字符串 = 关掉这条规则。
+   * 注意周报不在拦截范围里——周报是交付物不是催促，到点照常生成、照常补发。
+   */
+  earlyOff: '5:17:00',
 }
 
 function emptyStore() {
@@ -1405,7 +1439,9 @@ export function apply(ctx) {
     if (opt?.enabled !== true) return
     // 静止时段（默认 12:30-14:00 吃饭+午睡）里待办提醒也要让路——用户说的是「任何提醒都不要」，
     // 这里不像 tick 那样有统一的入口拦截（它是从待办同步里直接调的），所以单独挡一道。
-    if (inQuiet(new Date())) return
+    // 提前收工（默认周五 17:00 后）同理：人都走了，到点提醒只是往手机上添噪音。
+    const nowAt = new Date()
+    if (inQuiet(nowAt) || afterWorkEnd(nowAt)) return
     const now = Date.now()
     for (const todo of todos) {
       const due = todo.dueAt
@@ -3373,6 +3409,28 @@ export function apply(ctx) {
     if (splitQuiet(store.config.quietStart).length !== splitQuiet(store.config.quietEnd).length) {
       return { ok: false, text: '静止时段的起点和终点数量必须一致（多段用逗号隔开，一一对应）。' }
     }
+    if (patch.earlyOff !== undefined) {
+      const raw = splitQuiet(patch.earlyOff)
+      const parsed = []
+      for (const entry of raw) {
+        const rule = parseEarlyOff(entry)
+        if (rule === null) {
+          return { ok: false, text: `earlyOff 要写成「星期几:HH:MM」，星期几取 1（周一）到 7（周日），如 5:17:00；写错的是「${entry}」。` }
+        }
+        parsed.push(`${rule.day}:${fmtMin(rule.at)}`)
+      }
+      store.config.earlyOff = parsed.join(',')
+      applied.push(
+        parsed.length === 0
+          ? '提前收工：关'
+          : `提前收工 ${parsed.map((s) => {
+              const cut = s.indexOf(':')
+              const d = s.slice(0, cut)
+              const hm = s.slice(cut + 1)
+              return `${WEEKDAY_NAMES[Number(d) - 1]} ${hm} 之后不提醒`
+            }).join('、')}`,
+      )
+    }
     saveStore(store)
     return { ok: true, text: applied.length === 0 ? '没有要改的字段。' : `已更新：${applied.join('、')}` }
   }
@@ -4024,6 +4082,30 @@ export function apply(ctx) {
   }
 
   /**
+   * 解析「提前收工」规则：'5:17:00' → [{ day: 5, at: 1020 }]。
+   * 跟静止时段分开，是因为这两件事的语义不一样：静止时段是「每天这个点别吵」，
+   * 提前收工是「这一天到点人走了」。混进 quietStart 会让「周五」这个信息没处放。
+   */
+  function earlyOffRules() {
+    const rules = []
+    for (const entry of splitQuiet(store.config.earlyOff)) {
+      const rule = parseEarlyOff(entry)
+      if (rule !== null) rules.push(rule)
+    }
+    return rules
+  }
+
+  /**
+   * 现在是不是「已经收工」——命中的那一天且过了点，就一直静到当天结束。
+   *
+   * 跟 inQuiet 一样是硬拦：久坐、喝水、写记录提醒、待办到期全部让路。
+   * 但周报不同——周报是交付物，不是催他干活，所以 tick 里周报那段不归这里管。
+   */
+  function afterWorkEnd(now) {
+    return isAfterWorkEnd(earlyOffRules(), now)
+  }
+
+  /**
    * 进了静止时段就把所有提醒计时器推到「现在」，出窗口后重新起算一个完整间隔。
    * 不这么做的话，回来那一刻久坐和喝水会同时到点，两条提醒一起砸过来。
    */
@@ -4170,6 +4252,11 @@ export function apply(ctx) {
       resetReminderTimers(now, key)
       return
     }
+    // 提前收工（默认周五 17:00 后）：人在路上/到家了，久坐提醒没有任何意义
+    if (afterWorkEnd(now)) {
+      resetReminderTimers(now, key)
+      return
+    }
     if (minutes < startAt || minutes > endAt) return
     const checkinAt = parseHm(entry.checkin)
     const floor = checkinAt === null ? startAt : Math.max(startAt, checkinAt)
@@ -4298,6 +4385,11 @@ export function apply(ctx) {
       resetReminderTimers(now, key)
       return
     }
+    // 提前收工（默认周五 17:00 后）同样让路，理由和久坐一致
+    if (afterWorkEnd(now)) {
+      resetReminderTimers(now, key)
+      return
+    }
     if (minutes < startAt || minutes > endAt) return
     const checkinAt = parseHm(entry.checkin)
     const floor = checkinAt === null ? startAt : Math.max(startAt, checkinAt)
@@ -4417,17 +4509,25 @@ export function apply(ctx) {
       if (claimImTest('delayedTestClaimed')) void notifyReminder('delayed-test-v1', '小鱼延迟提醒测试：这条消息是电脑到时间后主动发出的。若 iPhone 锁屏也收到了通知，说明当前双端提醒链路跑通啦。')
     }
 
+    /**
+     * 提前收工（默认周五 17:00 之后）：人已经不在工位了，久坐、喝水、写记录提醒全部让路。
+     * 跟静止时段一样把计时器推到当前，周一一坐下不会先挨两条连珠炮。
+     * 周报不归这里管——它是交付物而不是催促，到点照常生成、照常补发（见下面那段）。
+     */
+    const offWork = afterWorkEnd(now)
+    if (offWork) resetReminderTimers(now, key)
+
     // 久坐提醒：只在「当天已打卡 + 工作日 + 落在 stretchStart~stretchEnd」时才累计，
     // 用打卡时刻做锚点，每 stretchEvery 分钟提醒一次，跨过午休不补计数。
-    await maybeStretch(now)
+    if (!offWork) await maybeStretch(now)
 
     // 喝水提醒：跟久坐错开间隔，且久坐刚响过就让路（气泡只能显示一条，撞上会互相顶掉）
-    await maybeWater(now)
+    if (!offWork) await maybeWater(now)
 
     // 上次周报没推出去的话，到这里每 10 分钟补试一次
     await retryWeeklyPush(now)
 
-    if (!isWeekend(now)) {
+    if (!offWork && !isWeekend(now)) {
       const reminderAt = parseHm(store.config.reminderTime)
       if (reminderAt !== null && minutes >= reminderAt && flags.reminder !== true) {
         const entry = dayEntry(store, key)
@@ -4577,7 +4677,7 @@ export function apply(ctx) {
             'action=status 查看今天打卡、今天记录、本周概况、连续出勤；' +
             'action=week 输出本周可复盘的详细统计并写出周报文件，style=stat 出统计表（默认），style=article 出成文版（可直接发公众号）；' +
             'action=week_send 不但生成周报，还把正文直接推到用户微信（长文自动分片），用于「现在就把周报发我」；' +
-            'action=config 修改配置，可选 reminder_time / baseline / weekly_time / weekly_day / adopt_untimed_todos / report_copy_dir / stretch_every / stretch_start / stretch_end / stretch_to_im / water_every / water_start / water_end / water_to_im / quiet_start / quiet_end；adopt_untimed_todos=true 表示把桌宠待办里没设截止时间的条目自动收进「想学的」池子（默认开），带截止时间的限期任务不动；report_copy_dir 设了之后每份周报除了插件归档，还会往那个目录（如桌面）另存一份；stretch_every=久坐提醒间隔分钟数（0 关，默认 50），stretch_start/stretch_end 是提醒时段（默认 09:30-18:00），stretch_to_im=久坐提醒是否也推微信（默认 false，只弹桌宠气泡）；water_every=喝水提醒间隔分钟数（0 关，默认 60），water_start/water_end 是喝水提醒时段（默认 09:30-21:00），water_to_im=喝水提醒是否也推微信（默认 false）；quiet_start/quiet_end=静止时段（默认 12:30,18:30 与 14:00,19:30，即午饭午睡和晚饭两段），这段时间一条提醒都不发，多段用逗号分隔、起止一一对应；所有提醒只在工作日发，不动周末；' +
+            'action=config 修改配置，可选 reminder_time / baseline / weekly_time / weekly_day / adopt_untimed_todos / report_copy_dir / stretch_every / stretch_start / stretch_end / stretch_to_im / water_every / water_start / water_end / water_to_im / quiet_start / quiet_end / early_off；adopt_untimed_todos=true 表示把桌宠待办里没设截止时间的条目自动收进「想学的」池子（默认开），带截止时间的限期任务不动；report_copy_dir 设了之后每份周报除了插件归档，还会往那个目录（如桌面）另存一份；stretch_every=久坐提醒间隔分钟数（0 关，默认 50），stretch_start/stretch_end 是提醒时段（默认 09:30-18:00），stretch_to_im=久坐提醒是否也推微信（默认 false，只弹桌宠气泡）；water_every=喝水提醒间隔分钟数（0 关，默认 60），water_start/water_end 是喝水提醒时段（默认 09:30-21:00），water_to_im=喝水提醒是否也推微信（默认 false）；quiet_start/quiet_end=静止时段（默认 12:30,18:30 与 14:00,19:30，即午饭午睡和晚饭两段），这段时间一条提醒都不发，多段用逗号分隔、起止一一对应；early_off=提前收工（默认 5:17:00，即周五 17:00 之后不再提醒），写法「星期几:HH:MM」（1=周一…7=周日），多段用逗号分隔，空字符串关闭，这之后久坐/喝水/写记录/待办到期全部静默、周报照常生成；所有提醒只在工作日发，不动周末；' +
             'action=plan_add 往「想学的池子」里丢一条，text 是想学的东西（想到什么丢什么），可选 due_at 给个截止时间（"2026-11-20 10:20" 或毫秒时间戳）；这条清单已和桌宠「待办事项」合并，带截止时间的会投影成带日期待办，到点桌宠会分档提醒；' +
             'action=plan_list 看池子里有什么（未完成的在前）；' +
             'action=plan_today 看今天划掉了几条、池子里还剩什么；' +
@@ -4740,6 +4840,10 @@ export function apply(ctx) {
               },
               quiet_start: { type: 'string', description: 'action=config：静止时段起点 HH:MM，这段时间一条提醒都不发（默认 12:30,18:30）。多段用逗号分隔，和 quiet_end 一一对应。' },
               quiet_end: { type: 'string', description: 'action=config：静止时段终点 HH:MM（默认 14:00,19:30）。多段用逗号分隔。' },
+              early_off: {
+                type: 'string',
+                description: 'action=config：提前收工（默认 5:17:00，即周五 17:00 之后不再提醒）。写法「星期几:HH:MM」，星期几 1=周一 … 7=周日，多段用逗号分隔；空字符串关闭。这段时间久坐/喝水/写记录/待办到期全部静默，周报照常生成。',
+              },
             },
             required: ['action'],
             additionalProperties: false,
@@ -4814,6 +4918,7 @@ export function apply(ctx) {
                 waterToIm: args?.water_to_im,
                 quietStart: args?.quiet_start,
                 quietEnd: args?.quiet_end,
+                earlyOff: args?.early_off,
               }).text
             }
             if (action === 'profile') return updateProfile(args?.profile_action, args?.text).text
@@ -5121,5 +5226,5 @@ export function apply(ctx) {
  * 这几件事（截断在哪断、气泡停多久）都靠肉眼看气泡是验不准的，
  * 必须能在测试里直接拿数字断言。它们本身是纯函数，导出没有副作用。
  */
-export const __test = { clip, bubbleDuration, flatText, bestIntent, reminderInterval }
+export const __test = { clip, bubbleDuration, flatText, bestIntent, reminderInterval, parseEarlyOff, isAfterWorkEnd }
 
