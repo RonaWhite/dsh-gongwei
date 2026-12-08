@@ -3269,16 +3269,20 @@ export function apply(ctx) {
         ? '想学的池子是空的。'
         : `想学的池子：${openPlans} 条没做${donePlansToday > 0 ? `，今天划掉 ${donePlansToday} 条` : ''}。`,
     )
-    // 提醒的「回应情况」：只报事实，不评价。这两个数字是唯一能反映
-    // 「提醒到底有没有用」的证据——被催 6 次、主动报备 2 次，比「今天要加油」有用得多。
+    // 提醒的「回应情况」：只报事实，不评价。先说他做到了什么，再说我提醒过几次——
+    // 顺序很重要，这不是记分牌，是「今天我过得怎么样」。
     const st = store.flags[key]?.stretch
     const wt = store.flags[key]?.water
     const prompted = Number(st?.count) || 0
     const moved = Number(st?.doneCount) || 0
     const drank = Number(wt?.doneCount) || 0
-    if (prompted > 0 || moved > 0 || drank > 0) {
-      lines.push(`今天久坐提醒 ${prompted} 次，你主动报备动过 ${moved} 次；喝水 ${drank} 次。`)
-    }
+    const did = []
+    if (moved > 0) did.push(`动过 ${moved} 次`)
+    if (drank > 0) did.push(`喝水 ${drank} 次`)
+    const parts = []
+    if (did.length > 0) parts.push(did.join('、'))
+    if (prompted > 0) parts.push(`我提醒过 ${prompted} 次`)
+    if (parts.length > 0) lines.push(`今天${parts.join('；')}。`)
     return lines.join('\n')
   }
 
@@ -4152,9 +4156,8 @@ export function apply(ctx) {
       },
     }
     saveStore(store)
-    const total = store.flags[key].stretch.count ?? 0
-    const tail = total > 0 ? `（今天被催了 ${total} 次）` : ''
-    return `记下了，你刚动过${tail}。计时器重置，下次提醒从现在起算。`
+    // 只说自己做到的事，不报「提醒了你几次」——那串数字是给我复盘用的，不是给他看的。
+    return `记下了，今天第 ${doneCount} 次主动活动。计时器重置，下次提醒从现在起算。`
   }
 
   /** 手动报备喝水；顺手记一下今天喝了几次，周报里能给个真实数字。 */
@@ -4199,12 +4202,12 @@ export function apply(ctx) {
       state.muteUntil = endOfDay(now)
       store.flags[key] = { ...store.flags[key], stretch: state }
       saveStore(store)
-      return '行，那我今天不再催你起来了。想动的时候说一句「起来了」，我照样记。'
+      return '行，今天就不打扰你起来了。想动的时候说一句「起来了」，我照样记。'
     }
-    return `好，${minutes} 分钟后再问你一次。今天已经说过 ${ignoredCount} 次「先不动」了，我这边会把提醒放慢。`
+    return `好，${minutes} 分钟后再问你一次。今天已经说过 ${ignoredCount} 次「先不动」了，我这边会把间隔放长。`
   }
 
-  /** 「今天别催起来」：当天剩余时间不再提醒久坐。喝水是另一件事，要关得单独说。 */
+  /** 「今天先别提醒起来」：当天剩余时间不再提醒久坐。喝水是另一件事，要关得单独说。 */
   function muteStretchToday(now = new Date()) {
     const key = dateKeyOf(now)
     store.flags[key] = {
@@ -4212,7 +4215,7 @@ export function apply(ctx) {
       stretch: { ...(store.flags[key]?.stretch ?? {}), muteUntil: endOfDay(now) },
     }
     saveStore(store)
-    return '今天不再催你起来了。想动的时候说一句「起来了」，我照样记。'
+    return '好，今天就不提醒你起来了。想动的时候说一句「起来了」，我照样记。'
   }
 
   /** 当天 23:59:59 的时间戳：拿来做「今天之内」的各种截止。 */
@@ -4342,12 +4345,12 @@ export function apply(ctx) {
       state.muteUntil = endOfDay(now)
       store.flags[key] = { ...store.flags[key], water: state }
       saveStore(store)
-      return '好，那今天不催你喝水了。想起的时候自己喝一口，跟我说一声我记着。'
+      return '好，那今天就不提喝水了。想起的时候自己喝一口，跟我说一声我记着。'
     }
-    return `${minutes} 分钟后再提一次。今天已经说过 ${ignoredCount} 次不喝了，我把喝水提醒也放慢。`
+    return `${minutes} 分钟后再提一次。今天已经说过 ${ignoredCount} 次不喝了，我把喝水的间隔也放长。`
   }
 
-  /** 「今天别催喝水了」。 */
+  /** 「今天先别提醒喝水」。 */
   function muteWaterToday(now = new Date()) {
     const key = dateKeyOf(now)
     store.flags[key] = {
@@ -4355,7 +4358,7 @@ export function apply(ctx) {
       water: { ...(store.flags[key]?.water ?? {}), muteUntil: endOfDay(now) },
     }
     saveStore(store)
-    return '今天不催你喝水了。'
+    return '好，今天就不提喝水了。'
   }
 
   /**
@@ -4703,8 +4706,8 @@ export function apply(ctx) {
             'action=book_show 看一本书记了什么（不填 book 就看书单概览），阅读全文用；' +
             'action=book_drop 删一条读书记录，ref 是关键词。' +
             '提醒反馈（插件看不见人，只能靠用户说）：' +
-            'action=stretch_done 用户说他刚起来走动过 / 刚活动过；action=stretch_snooze 说这次先不动；action=stretch_mute 说今天别再催久坐；' +
-            'action=water_done 说刚喝过水；action=water_snooze 说这次先不喝；action=water_mute 说今天别再催喝水。' +
+            'action=stretch_done 用户说他刚起来走动过 / 刚活动过；action=stretch_snooze 说这次先不动；action=stretch_mute 说今天先别提醒久坐；' +
+            'action=water_done 说刚喝过水；action=water_snooze 说这次先不喝；action=water_mute 说今天先别提醒喝水。' +
             '用户说「我开始读 X 了」「这本书读完了」「摘一句」「书里有句」「书友说」「我觉得这本书」时用这些 action；摘录必须保留原文，不要改写、不要替我归纳——我的总结放 book_thought。' +
             '用户说「打卡」「记一下今天学了什么」「这周怎么样」「连续几天了」「我想学…」「把 X 标成看完了」「池子里还剩什么」「周末小变化」「这周末我…」「记个周末灵感」「我起来了」「刚喝过水」「先不动」「别催了」，或说「记住xxx」「以后叫你xxx」这类要长期记住的话时用这个工具。',
           parameters: {
@@ -5038,7 +5041,7 @@ export function apply(ctx) {
     ['喝过了', ['喝过了', '喝了', '喝完水了', 'water-done']],
     ['先不动', ['先不动', '不想动', '现在不动', '待会儿再动', 'stretch-snooze']],
     ['先不喝', ['先不喝', '不渴', '不想喝', 'water-snooze']],
-    ['别催了', ['别催了', '今天别催', '别提醒了', 'mute']],
+    ['别催了', ['别催了', '今天别催', '别提醒了', '先别提醒', '今天先别提醒', '安静会儿', '歇一天', 'mute']],
   ]
 
   /** 动词别名 → 规范动词，长的在前，保证最长匹配。 */
@@ -5073,8 +5076,8 @@ export function apply(ctx) {
     return commands.register({
           name: 'gongwei',
           description:
-            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜别催了',
-          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号 / 读 <书名> / 摘 <原文> / 旁注 / 想法 / 读完了 / 起来了 / 喝过了 / 先不动 / 先不喝 / 别催了' },
+            '工位打卡与学习记录：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜完了 <序号>｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜先别提醒',
+          input: { hint: '打卡 / 记 <内容> / 感想 <内容> / 想学 <内容> / 池子 / 完了 <序号> / 状态 / 周报 / 公众号 / 读 <书名> / 摘 <原文> / 旁注 / 想法 / 读完了 / 起来了 / 喝过了 / 先不动 / 先不喝 / 先别提醒' },
           handler: async (invocation) => {
             const { verb, text, unknown } = parseCommand(invocation?.rawInput)
             if (verb === '' && unknown) {
@@ -5188,7 +5191,7 @@ export function apply(ctx) {
             }
             return {
               kind: 'error',
-              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜别催了。读书记的面板在设置 → 读书记。',
+              text: '用法：/gongwei 打卡｜记 <内容>｜感想 <内容>｜想学 <内容>｜池子｜今天｜完了 <序号>｜撤销 <序号>｜删 <序号>｜搬（从桌宠待办导入）｜状态｜周报｜公众号｜读 <书名>｜摘 <原文>｜旁注 <书友说>｜想法 <内容>｜读完了 <书名>｜起来了｜喝过了｜先不动｜先不喝｜先别提醒。读书记的面板在设置 → 读书记。',
             }
           },
         })

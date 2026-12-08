@@ -2050,7 +2050,7 @@ check('负数被当成没忽略', ri(50, -5) === 50, ri(50, -5))
 
 // ② 「起来了」：计时器重置、记一次「主动动过」
 const doneS = await callS({ action: 'stretch_done' })
-check('起来了有回执', doneS.includes('刚动过'), doneS)
+check('起来了有回执', doneS.includes('主动活动'), doneS)
 const stS1 = readS().flags[todayKey]?.stretch
 check('起来了把 lastTs 推到当前', typeof stS1.lastTs === 'number' && Math.abs(stS1.lastTs - Date.now()) < 5000, stS1.lastTs)
 check('起来了记了主动动过次数', stS1.doneCount === 1, stS1.doneCount)
@@ -2074,15 +2074,15 @@ check('先不动设了 snoozeUntil', stS2.snoozeUntil > Date.now(), stS2.snoozeU
 check('先不动记了一次被忽略', stS2.ignoredCount === 1, stS2.ignoredCount)
 await callS({ action: 'stretch_snooze' })
 const third = await callS({ action: 'stretch_snooze' })
-check('第三次先不动就当天收工', third.includes('今天不再催'), third)
+check('第三次先不动就当天收工', third.includes('今天就不打扰你'), third)
 check('收工记了 muteUntil', readS().flags[todayKey].stretch.muteUntil > Date.now())
 check('收工后 ignoredCount 到 3', readS().flags[todayKey].stretch.ignoredCount === 3)
 
 // ⑥ 「别催了」：久坐喝水一起停
 const muteS = await callS({ action: 'stretch_mute' })
-check('别催久坐有回执', muteS.includes('不再催你起来'), muteS)
+check('别催久坐有回执', muteS.includes('今天就不提醒你起来'), muteS)
 const both = await cmdS('别催了')
-check('命令「别催了」两边一起停', both.text.includes('不再催你起来') && both.text.includes('不催你喝水'), both.text)
+check('命令「别催了」两边一起停', both.text.includes('今天就不提醒你起来') && both.text.includes('不提喝水'), both.text)
 
 // ⑦ 「先不喝」独立于久坐
 const snoozeW = await callS({ action: 'water_snooze' })
@@ -2090,17 +2090,17 @@ check('先不喝有回执', snoozeW.includes('分钟后再提'), snoozeW)
 
 // ⑧ 命令层：六个动词都能认出来
 const cmdDone = await cmdS('起来了')
-check('命令「起来了」生效', cmdDone.kind === 'success' && cmdDone.text.includes('刚动过'), cmdDone)
+check('命令「起来了」生效', cmdDone.kind === 'success' && cmdDone.text.includes('主动活动'), cmdDone)
 const cmdDrank = await cmdS('喝过了')
 check('命令「喝过了」生效', cmdDrank.kind === 'success' && cmdDrank.text.includes('喝水'), cmdDrank)
 const cmdSnooze = await cmdS('先不动')
 check('命令「先不动」生效', cmdSnooze.kind === 'success' && cmdSnooze.text.includes('分钟后再问'), cmdSnooze)
 check('命令「先不喝」生效', (await cmdS('先不喝')).kind === 'success')
-check('别名「我动了」也认', (await cmdS('我动了')).text.includes('刚动过'))
+check('别名「我动了」也认', (await cmdS('我动了')).text.includes('主动活动'))
 check('别名「喝了」也认', (await cmdS('喝了')).text.includes('喝水'))
 check('认不出的说法仍然报错（没被这些动词抢走）', (await cmdS('胡说八道')).kind === 'error')
 
-// ⑨ 状态里能看到「被催几次 / 主动报备几次」
+// ⑨ 状态里先说「做到了什么」，再说「提醒过几次」；一律不出现「催」这个字
 // 注意：不能往 state.json 里写一份假的期待它读回来——插件把 store 读进闭包了，
 // 手改文件不重载不生效。这里用插件自己累计出来的真实数字来断言。
 const stNow = readS().flags[todayKey]?.stretch ?? {}
@@ -2109,9 +2109,15 @@ const expectPrompt = Number(stNow.count) || 0
 const expectMoved = Number(stNow.doneCount) || 0
 const expectDrank = Number(wtNow.doneCount) || 0
 const statusS = await callS({ action: 'status' })
-check('状态里报久坐提醒次数', statusS.includes(`久坐提醒 ${expectPrompt} 次`), [statusS, expectPrompt])
-check('状态里报主动动过次数', statusS.includes(`主动报备动过 ${expectMoved} 次`), [statusS, expectMoved])
+check('状态里先说动过几次', statusS.includes(`动过 ${expectMoved} 次`), [statusS, expectMoved])
+// 没有真的发过提醒时就不必报「提醒过 0 次」——那行只在两者都有事时才有意义
+if (expectPrompt > 0) {
+  check('状态里再说提醒过几次', statusS.includes(`我提醒过 ${expectPrompt} 次`), [statusS, expectPrompt])
+} else {
+  check('没提醒过就不报提醒次数', !statusS.includes('我提醒过'), statusS.slice(-160))
+}
 check('状态里报喝水次数', statusS.includes(`喝水 ${expectDrank} 次`), [statusS, expectDrank])
+check('状态行里没有「催」字', !statusS.includes('催'), statusS.slice(-160))
 check('这几次报备确实被累计了', expectMoved >= 3 && expectDrank >= 2, [expectMoved, expectDrank])
 
 // ⑩ 菜单里出现两个新的反馈项
